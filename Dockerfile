@@ -59,26 +59,28 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
 # x86_64 (amd64) runtime libs: Android SDK/NDK tools (clang, aapt2, cmake) are
 # x86_64-only prebuilts. On an arm64 host the kernel binfmt runs them through
 # qemu-x86_64; they still need the amd64 dynamic loader and libc/libstdc++
-# inside this image. arm64 apt sources (ports.ubuntu.com) carry no amd64
-# packages, so add an arch-scoped archive.ubuntu.com source.
-RUN cat > /etc/apt/sources.list.d/ubuntu-amd64.sources <<'SRC'
-Types: deb
-URIs: http://archive.ubuntu.com/ubuntu/
-Suites: noble noble-updates noble-security
-Components: main universe
-Architectures: amd64
-Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-SRC
-# Pin the arm64 ports sources to arm64, else adding the amd64 arch makes apt
-# ask ports.ubuntu.com for amd64 indexes (they do not exist there -> 404).
-RUN grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources \
-    || sed -i '/^Types: deb/a Architectures: arm64' /etc/apt/sources.list.d/ubuntu.sources
-RUN dpkg --add-architecture amd64 \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-      libc6:amd64 libstdc++6:amd64 libgcc-s1:amd64 libtinfo6:amd64 libxml2:amd64 zlib1g:amd64 \
-    && ln -sf /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2 \
-    && apt-get clean && rm -rf /var/lib/apt/lists/*
+# inside this image. Native amd64 builds skip this step entirely (no need).
+# On arm64, ports.ubuntu.com (the default arm64 source) carries no amd64
+# packages: pin it to arm64 and add an arch-scoped archive.ubuntu.com source.
+RUN if [ "$(dpkg --print-architecture)" = arm64 ]; then \
+      set -eu; \
+      grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources \
+        || sed -i '/^Types: deb/a Architectures: arm64' /etc/apt/sources.list.d/ubuntu.sources; \
+      printf '%s\n' \
+        'Types: deb' \
+        'URIs: http://archive.ubuntu.com/ubuntu/' \
+        'Suites: noble noble-updates noble-security' \
+        'Components: main universe' \
+        'Architectures: amd64' \
+        'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+        > /etc/apt/sources.list.d/ubuntu-amd64.sources; \
+      dpkg --add-architecture amd64; \
+      apt-get update; \
+      apt-get install -y --no-install-recommends \
+        libc6:amd64 libstdc++6:amd64 libgcc-s1:amd64 libtinfo6:amd64 libxml2:amd64 zlib1g:amd64; \
+      ln -sf /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2; \
+      apt-get clean; rm -rf /var/lib/apt/lists/*; \
+    fi
 
 # actions/runner agent, baked in so containers start without downloads.
 # SHA256 per arch for RUNNER_VERSION (update together with the version):
