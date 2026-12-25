@@ -42,6 +42,10 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
        > /etc/apt/sources.list.d/github-cli.list \
     && apt-get update && apt-get install -y --no-install-recommends gh \
     && curl -fsSL -o /tmp/docker.tgz https://download.docker.com/linux/static/stable/${DARCH}/docker-27.3.1.tgz \
+    && case "$DARCH" in \
+         aarch64) echo "4da6a6c7502b7ab561675a5ff5ac192d9b49d76d0b8847cf17ade246122279f4  /tmp/docker.tgz" ;; \
+         x86_64) echo "9b4f6fe406e50f9085ee474c451e2bb5adb119a03591f467922d3b4e2ddf31d3  /tmp/docker.tgz" ;; \
+       esac | sha256sum -c - \
     && tar xzf /tmp/docker.tgz -C /tmp docker/docker \
     && install -m 0755 /tmp/docker/docker /usr/local/bin/docker \
     && curl -fsSL -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v4.44.5/yq_linux_${YQ_ARCH}" \
