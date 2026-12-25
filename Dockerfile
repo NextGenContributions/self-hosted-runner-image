@@ -69,6 +69,10 @@ Components: main universe
 Architectures: amd64
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 SRC
+# Pin the arm64 ports sources to arm64, else adding the amd64 arch makes apt
+# ask ports.ubuntu.com for amd64 indexes (they do not exist there -> 404).
+RUN grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources \
+    || sed -i '/^Types: deb/a Architectures: arm64' /etc/apt/sources.list.d/ubuntu.sources
 RUN dpkg --add-architecture amd64 \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
