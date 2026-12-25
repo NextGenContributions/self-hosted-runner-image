@@ -56,6 +56,26 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
     && chmod 0755 /usr/local/bin/yq \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# x86_64 (amd64) runtime libs: Android SDK/NDK tools (clang, aapt2, cmake) are
+# x86_64-only prebuilts. On an arm64 host the kernel binfmt runs them through
+# qemu-x86_64; they still need the amd64 dynamic loader and libc/libstdc++
+# inside this image. arm64 apt sources (ports.ubuntu.com) carry no amd64
+# packages, so add an arch-scoped archive.ubuntu.com source.
+RUN cat > /etc/apt/sources.list.d/ubuntu-amd64.sources <<'SRC'
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu/
+Suites: noble noble-updates noble-security
+Components: main universe
+Architectures: amd64
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+SRC
+RUN dpkg --add-architecture amd64 \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+      libc6:amd64 libstdc++6:amd64 libgcc-s1:amd64 libtinfo6:amd64 libxml2:amd64 zlib1g:amd64 \
+    && ln -sf /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2 \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
 # actions/runner agent, baked in so containers start without downloads.
 # SHA256 per arch for RUNNER_VERSION (update together with the version):
 #   arm64 e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0
