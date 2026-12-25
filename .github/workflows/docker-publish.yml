@@ -1,0 +1,64 @@
+name: docker-publish
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      major-minor:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-publish-${{ github.ref }}-${{ inputs.version || 'event' }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name != 'pull_request'
+    uses: NextGenContributions/docker-multiarch-template/.github/workflows/docker-publish.yml@7102a30c24e3a5963398dac3c627647e9337d0f8
+    permissions:
+      contents: read
+      packages: write
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+      platforms: linux/amd64,linux/arm64
+      push: true
+      # Each release starts with a fresh package-install cache.
+      cache-scope: ${{ inputs.version != '' && format('release-{0}', inputs.version) || format('build-{0}', github.sha) }}
+      tags: |
+        type=ref,event=branch
+        type=ref,event=tag
+        type=semver,pattern={{version}}
+        type=semver,pattern={{major}}.{{minor}}
+        type=sha,format=short,prefix=sha-
+        type=raw,value=${{ inputs.version }},enable=${{ inputs.version != '' }}
+        type=raw,value=v${{ inputs.version }},enable=${{ inputs.version != '' }}
+        type=raw,value=${{ inputs.major-minor }},enable=${{ inputs.version != '' }}
+        type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || inputs.version != '' }}
+        type=raw,value=latest,enable={{is_default_branch}}
+      test-command: |
+        set -euo pipefail
+        for tool in git gh jq yq python3 node go docker tar gzip; do
+          docker run --rm --entrypoint bash "$IMAGE" -c "command -v $tool" >/dev/null \
+            || { echo "::error::$tool missing from linux/${EXPECTED_ARCH}"; exit 1; }
+        done
+        docker run --rm --entrypoint bash "$IMAGE" -c '
+          [ "$(id -u runner)" = "1001" ]
+          /opt/actions-runner/bin/Runner.Listener --version
+          yq --version | grep -q mikefarah
+          docker buildx version >/dev/null
+          python3 --version; node --version; go version
+        '
