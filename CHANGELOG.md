@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.2] - 2026-12-25
+
+### Changed
+
+- fix: amd64 loader libs step only on arm64 targets (skip native amd64)
+- fix: pin ports sources to arm64 so amd64 arch update succeeds
+
+
 ## [1.0.1] - 2026-12-25
 
 ### Changed
