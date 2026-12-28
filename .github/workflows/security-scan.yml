@@ -119,7 +119,7 @@ jobs:
           fail=0
           # Python: ruff (bandit ruleset S) + bandit
           if [ -n "$(git ls-files '*.py')" ] || [ -f pyproject.toml ] || [ -f requirements.txt ]; then
-            if command -v ruff >/dev/null; then ruff check --select S . || fail=1; fi
+            if command -v ruff >/dev/null; then ruff check --select S --output-format json . > reports/ruff.json 2>/dev/null || fail=1; fi
             if command -v bandit >/dev/null; then bandit -r . -f json -o reports/bandit.json -ll || fail=1; fi
           fi
           # Go: gosec + govulncheck in every module dir (root or nested)
@@ -200,8 +200,12 @@ jobs:
             echo "| opengrep | $OUT_OPENGREP | $(count reports/opengrep.json) |"
             echo "| trivy | $OUT_TRIVY | $(count reports/trivy.json) |"
             echo "| osv-scanner | $OUT_OSV | $(count reports/osv.json) |"
-            echo "| language checks | $OUT_LANG | see reports/ |"
-            echo "| clamscan | $OUT_CLAMAV | see reports/clamscan.txt |"
+            echo "| bandit (python) | $OUT_LANG | $(count reports/bandit.json) |"
+            echo "| ruff S-rules (python) | $OUT_LANG | $(count reports/ruff.json) |"
+            echo "| gosec/govulncheck (go) | $OUT_LANG | $(count reports/gosec.json) |"
+            echo "| cargo-audit (rust) | $OUT_LANG | $(count reports/cargo-audit.json) |"
+            echo "| lockfile-lint/npm (node) | $OUT_LANG | see reports/ |"
+            echo "| clamscan | $OUT_CLAMAV | $(grep -c 'FOUND' reports/clamscan.txt 2>/dev/null || echo n/a) |"
           } >> "$GITHUB_STEP_SUMMARY"
           failed=0
           for o in "$OUT_GITLEAKS" "$OUT_ZIZMOR" "$OUT_OPENGREP" "$OUT_TRIVY" "$OUT_OSV" "$OUT_LANG" "$OUT_CLAMAV"; do
