@@ -229,6 +229,11 @@ jobs:
 
           ICON = {"success": "✅ success", "failure": "❌ failure", "skipped": "⏭️ skipped"}
 
+          SEV_EMOJI = {"CRITICAL": "🔴", "HIGH": "🟠", "ERROR": "🟠", "MEDIUM": "🟡", "MODERATE": "🟡",
+                     "WARNING": "🟡", "LOW": "🔵", "INFO": "⚪"}
+          def sev_emoji(sev):
+              return SEV_EMOJI.get(str(sev or "").upper(), "")
+
           def severities(kind, d):
               sev = []
               if d is None:
@@ -251,7 +256,7 @@ jobs:
               sev = [str(x).upper() for x in sev if x]
               order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "MODERATE": 2, "LOW": 3, "ERROR": 0, "WARNING": 1, "INFO": 2}
               c = collections.Counter(sev)
-              return [f"{n} {k}" for k, n in sorted(c.items(), key=lambda kv: (order.get(kv[0], 9), kv[0]))]
+              return [f"{sev_emoji(k)} {n} {k}" if sev_emoji(k) else f"{n} {k}" for k, n in sorted(c.items(), key=lambda kv: (order.get(kv[0], 9), kv[0]))]
 
           def count(kind, name):
               """Return int count, or None when no report exists."""
@@ -390,7 +395,9 @@ jobs:
                   finding = clean(msg, 160)
                   if dup > 1:
                       finding += f" (×{dup})"
-                  lines.append(f"| **{clean(rid, 80)}** | {clean(sev, 20) or '—'} | {loc_cell(loc)} | {finding} |")
+                  sevtxt = clean(sev, 20)
+                  sevcell = f"{sev_emoji(sevtxt)} {sevtxt}" if sevtxt and sev_emoji(sevtxt) else (sevtxt or "—")
+                  lines.append(f"| **{clean(rid, 80)}** | {sevcell} | {loc_cell(loc)} | {finding} |")
               if len(deduped) > MAX_PER:
                   lines.append(f"\n_…and {len(deduped) - MAX_PER} more in the artifact._")
               sections.append("\n".join(lines))
