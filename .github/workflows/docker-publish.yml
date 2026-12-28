@@ -6,6 +6,15 @@ on:
   push:
     branches: [main]
     tags: ['v*.*.*']
+    # Only image-affecting changes publish a new package version.
+    # Workflow-only changes (e.g. security-scan.yml) merge without a
+    # rebuild; the Sunday release (workflow_call) is unaffected.
+    paths:
+      - Dockerfile
+      - container-entrypoint.sh
+      - .github/workflows/docker-publish.yml
+      - VERSION
+      - CHANGELOG.md
   workflow_call:
     inputs:
       ref:

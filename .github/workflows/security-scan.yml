@@ -159,8 +159,10 @@ jobs:
         run: |
           command -v clamscan >/dev/null || { echo "clamscan not in image; skipping"; exit 0; }
           clamscan --database="${CLAMAV_DB_DIR:-/opt/security-dbs/clamav}" \
-            --recursive --infected --exclude-dir='^\.git' . | tee reports/clamscan.txt
-          ! grep -q "Infected files: 0" reports/clamscan.txt
+            --recursive --infected --exclude-dir='^\.git' . | tee reports/clamscan.txt || true
+          # Clean only when clamscan itself reported zero infected files;
+          # any infection (or a clamscan error) fails this step.
+          grep -q "Infected files: 0" reports/clamscan.txt
 
       - name: Summary & artifacts
         if: always()
