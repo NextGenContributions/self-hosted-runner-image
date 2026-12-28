@@ -184,12 +184,16 @@ jobs:
         env:
           FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
           SUMMARY_PROFILE: ${{ inputs.profile }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           python3 - reports <<'PYEOF' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
-          import collections, json, os, pathlib, re, sys
+          import collections, json, os, pathlib, re, sys, urllib.parse
 
           R = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "reports")
           PROFILE = os.environ.get("SUMMARY_PROFILE", "")
+          REPO_URL = os.environ.get("REPO_URL", "").rstrip("/")
+          HEAD_SHA = os.environ.get("HEAD_SHA", "")
           MAX_PER = 50
           MAX_LINE = 220
 
@@ -331,7 +335,7 @@ jobs:
           out = verdict + "\n\n"
           out += "| Scanner | Status | Findings |\n|---|---|---|\n" + "\n".join(table) + "\n"
 
-          # ---- findings detail ----
+          # ---- findings detail, as one table per scanner ----
           def clean(s, n=140):
               s = re.sub(r"\s+", " ", str(s or "")).replace("|", "\\|")
               if len(s) > n:
@@ -344,33 +348,62 @@ jobs:
               except Exception:
                   return str(path)
 
+          def loc_cell(loc):
+              """Location cell, linked to the exact line when we know repo+sha."""
+              loc = str(loc or "")
+              if not loc or loc.startswith("/") or loc.startswith("../"):
+                  return f"`{loc}`" if loc else "—"
+              m = re.match(r"^(.*):(\d+)$", loc)
+              if REPO_URL and HEAD_SHA:
+                  if m:
+                      path, line = m.group(1), m.group(2)
+                      url = f"{REPO_URL}/blob/{HEAD_SHA}/{urllib.parse.quote(path)}#L{line}"
+                      return f"[`{loc}`]({url})"
+                  return f"[`{loc}`]({REPO_URL}/blob/{HEAD_SHA}/{urllib.parse.quote(loc)})"
+              return f"`{loc}`"
+
+          SEV_RANK = {"CRITICAL": 0, "HIGH": 1, "ERROR": 1, "MEDIUM": 2, "MODERATE": 2, "WARNING": 2, "LOW": 3, "INFO": 3}
+          def sev_rank(sev):
+              return SEV_RANK.get(str(sev or "").upper(), 4)
+
           sections = []
-          def add(title, items):
-              items = [i for i in items if i]
-              if not items:
+          def add(title, rows):
+              # rows: (id, severity, location, message); dedupe exact rows, worst-first
+              seen = {}
+              order = []
+              for rid, sev, loc, msg in rows:
+                  key = (rid, sev, loc, msg)
+                  if key in seen:
+                      seen[key] += 1
+                  else:
+                      seen[key] = 1
+                      order.append(key)
+              deduped = [(k, seen[k]) for k in order]
+              deduped.sort(key=lambda kv: sev_rank(kv[0][1]))
+              if not deduped:
                   return
               head = f"### {title}"
-              if len(items) > MAX_PER:
-                  head += f" ({len(items)} findings, first {MAX_PER} shown)"
-              lines = [head]
-              for it in items[:MAX_PER]:
-                  it = it.replace("\n", " ")
-                  if len(it) > MAX_LINE:
-                      it = it[:MAX_LINE].rsplit(" ", 1)[0] + "…"
-                  lines.append(f"- {it}")
-              if len(items) > MAX_PER:
-                  lines.append(f"- …and {len(items) - MAX_PER} more (see artifact)")
+              if len(deduped) > MAX_PER:
+                  head += f" ({len(deduped)} findings, first {MAX_PER} shown)"
+              lines = [head, "", "| ID | Severity | Location | Finding |", "|---|---|---|---|"]
+              for (rid, sev, loc, msg), dup in deduped[:MAX_PER]:
+                  finding = clean(msg, 160)
+                  if dup > 1:
+                      finding += f" (×{dup})"
+                  lines.append(f"| **{clean(rid, 80)}** | {clean(sev, 20) or '—'} | {loc_cell(loc)} | {finding} |")
+              if len(deduped) > MAX_PER:
+                  lines.append(f"\n_…and {len(deduped) - MAX_PER} more in the artifact._")
               sections.append("\n".join(lines))
 
           d = load("gitleaks.json")
           if isinstance(d, list) and d:
               add("Secrets (gitleaks)", [
-                  f"**{x.get('RuleID','?')}** `{rel(x.get('File','?'))}:{x.get('StartLine','?')}` — {clean(x.get('Description',''))}"
+                  (x.get("RuleID", "?"), "", f"{rel(x.get('File','?'))}:{x.get('StartLine','?')}", x.get("Description", ""))
                   for x in d if isinstance(x, dict)])
 
           d = load("zizmor.json")
           if isinstance(d, list) and d:
-              items = []
+              rows = []
               for x in d:
                   if not isinstance(x, dict):
                       continue
@@ -379,74 +412,75 @@ jobs:
                       loc = x["locations"][0]["symbolic"]["key"]["Local"]["verbatim_path"]
                   except Exception:
                       pass
-                  sev = (x.get("determinations") or {}).get("severity", "?")
-                  items.append(f"**{x.get('ident','?')}** [{sev}] `{loc}` — {clean(x.get('desc',''))}")
-              add("Workflow hardening (zizmor)", items)
+                  rows.append((x.get("ident", "?"), (x.get("determinations") or {}).get("severity", "?"), loc, x.get("desc", "")))
+              add("Workflow hardening (zizmor)", rows)
 
           d = load("opengrep.json")
           if isinstance(d, dict) and d.get("results"):
-              items = []
+              rows = []
               for x in d["results"]:
                   short = str(x.get("check_id", "?")).split(".")[-1]
-                  msg = clean(((x.get("extra") or {}).get("message", "")), 120)
                   sev = (x.get("extra") or {}).get("severity", "?")
-                  items.append(f"**{short}** [{sev}] `{rel(x.get('path','?'))}:{((x.get('start') or {}).get('line'), '')[0]}` — {msg}")
-              add("SAST (opengrep)", items)
+                  rows.append((short, sev, f"{rel(x.get('path','?'))}:{((x.get('start') or {}).get('line'), '')[0]}",
+                               (x.get("extra") or {}).get("message", "")))
+              add("SAST (opengrep)", rows)
 
           d = load("trivy.json")
           if isinstance(d, dict) and d.get("Results"):
-              items = []
+              rows = []
               for res in d["Results"]:
                   for v in res.get("Vulnerabilities") or []:
-                      items.append(f"**{v.get('VulnerabilityID','?')}** [{v.get('Severity','?')}] {v.get('PkgName','?')} {v.get('InstalledVersion','?')} — {clean(v.get('Title',''),110)}")
+                      rows.append((v.get("VulnerabilityID", "?"), v.get("Severity", "?"), res.get("Target", ""),
+                                   f"{v.get('PkgName','?')} {v.get('InstalledVersion','?')} — {v.get('Title','')}"))
                   for m in res.get("Misconfigurations") or []:
-                      items.append(f"**{m.get('ID','?')}** [{m.get('Severity','?')}] `{res.get('Target','?')}` — {clean(m.get('Title',''),110)}")
-              add("Dependencies/IaC/secrets (trivy)", items)
+                      rows.append((m.get("ID", "?"), m.get("Severity", "?"), res.get("Target", ""), m.get("Title", "")))
+              add("Dependencies/IaC/secrets (trivy)", rows)
 
           d = load("osv.json")
           if isinstance(d, dict) and d.get("results"):
-              items = []
+              rows = []
               for res in d["results"]:
                   for pkg in res.get("packages") or []:
                       name = (pkg.get("package") or {}).get("name", "?")
                       eco = (pkg.get("package") or {}).get("ecosystem", "?")
                       for v in pkg.get("vulnerabilities") or []:
-                          items.append(f"**{v.get('id','?')}** [{eco}] {name} — {clean(v.get('summary') or v.get('details',''),110)}")
-              add("Dependency CVEs (osv-scanner)", items)
+                          rows.append((v.get("id", "?"), "", f"{eco}: {name}", v.get("summary") or v.get("details", "")))
+              add("Dependency CVEs (osv-scanner)", rows)
 
           d = load("bandit.json")
           if isinstance(d, dict) and d.get("results"):
               add("Bandit (python)", [
-                  f"**{x.get('test_id') or x.get('test_name') or x.get('issue_name','?')}** [{x.get('issue_severity','?')}] `{rel(x.get('filename','?'))}:{x.get('line_number','?')}` — {clean(x.get('issue_text',''),120)}"
+                  (x.get("test_id") or x.get("test_name") or x.get("issue_name", "?"), x.get("issue_severity", "?"),
+                   f"{rel(x.get('filename','?'))}:{x.get('line_number','?')}", x.get("issue_text", ""))
                   for x in d["results"]])
 
           d = load("ruff.json")
           if isinstance(d, list) and d:
-              items = []
+              rows = []
               for x in d:
                   loc = x.get("location") or {}
-                  items.append(f"**{x.get('code','?')}** `{rel(x.get('filename','?'))}:{loc.get('row','?')}` — {clean(x.get('message',''),120)}")
-              add("Ruff S-rules (python)", items)
+                  rows.append((x.get("code", "?"), "", f"{rel(x.get('filename','?'))}:{loc.get('row','?')}", x.get("message", "")))
+              add("Ruff S-rules (python)", rows)
 
           d = load("gosec.json")
           if isinstance(d, dict) and d.get("Issues"):
               add("gosec (go)", [
-                  f"**{x.get('rule_id','?')}** [{x.get('severity','?')}] `{rel(x.get('file','?'))}:{x.get('line','?')}` — {clean(x.get('details',''),120)}"
+                  (x.get("rule_id", "?"), x.get("severity", "?"), f"{rel(x.get('file','?'))}:{x.get('line','?')}", x.get("details", ""))
                   for x in d["Issues"]])
 
           d = load("cargo-audit.json")
           if isinstance(d, dict):
               lst = ((d.get("vulnerabilities") or {}).get("list")) or []
-              items = []
+              rows = []
               for x in lst:
                   adv = x.get("advisory") or {}
                   pkg = x.get("package") or {}
-                  items.append(f"**{adv.get('id','?')}** {pkg.get('name','?')} {pkg.get('version','?')} — {clean(adv.get('title',''),110)}")
-              add("cargo-audit (rust)", items)
+                  rows.append((adv.get("id", "?"), "", "", f"{pkg.get('name','?')} {pkg.get('version','?')} — {adv.get('title','')}"))
+              add("cargo-audit (rust)", rows)
 
           d = load("npm-audit.json")
           if isinstance(d, dict) and d.get("vulnerabilities"):
-              items = []
+              rows = []
               for name, v in d["vulnerabilities"].items():
                   if v.get("severity") not in ("high", "critical"):
                       continue
@@ -455,16 +489,24 @@ jobs:
                       if isinstance(entry, dict) and entry.get("title"):
                           title = entry["title"]
                           break
-                  items.append(f"**{name}** [{v.get('severity')}] range {v.get('range','?')} — {clean(title,110)}")
-              add("npm audit (node)", items)
+                  rows.append((name, v.get("severity", "?"), "", f"range {v.get('range','?')} — {title}"))
+              add("npm audit (node)", rows)
 
           t = text("lockfile-lint.txt")
           if t and "No issues detected" not in t:
-              add("lockfile-lint (node)", [ln.strip() for ln in t.splitlines() if ln.strip() and "issues detected" not in ln.lower()])
+              add("lockfile-lint (node)", [
+                  ("—", "", "", ln.strip()) for ln in t.splitlines()
+                  if ln.strip() and "issues detected" not in ln.lower()])
 
           t = text("clamscan.txt")
           if t:
-              add("Malware (clamscan)", [ln.strip() for ln in t.splitlines() if "FOUND" in ln])
+              rows = []
+              for ln in t.splitlines():
+                  if "FOUND" not in ln:
+                      continue
+                  path, _, sig = ln.partition(": ")
+                  rows.append(("FOUND", "", rel(path.strip()), sig.replace("FOUND", "").strip()))
+              add("Malware (clamscan)", rows)
 
           if sections:
               out += "\n<details><summary>Findings detail (first " + str(MAX_PER) + " per scanner; full reports in the artifact)</summary>\n\n"
