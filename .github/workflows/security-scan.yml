@@ -122,31 +122,34 @@ jobs:
             if command -v ruff >/dev/null; then ruff check --select S . || fail=1; fi
             if command -v bandit >/dev/null; then bandit -r . -f json -o reports/bandit.json -ll || fail=1; fi
           fi
-          # Go: gosec + govulncheck
-          if [ -f go.mod ]; then
-            if command -v gosec >/dev/null; then gosec -fmt json -out reports/gosec.json ./... || fail=1; fi
-            if command -v govulncheck >/dev/null; then govulncheck ./... || fail=1; fi
-          fi
-          # Rust: cargo-audit (offline baked DB) + cargo-deny when deny.toml exists
-          if [ -f Cargo.lock ]; then
+          # Go: gosec + govulncheck in every module dir (root or nested)
+          for mod in $(git ls-files -- 'go.mod' '*/go.mod' 2>/dev/null | sort -u); do
+            d=$(dirname "$mod")
+            if command -v gosec >/dev/null; then (cd "$d" && gosec -fmt json -out "$GITHUB_WORKSPACE/reports/gosec.json" ./...) || fail=1; fi
+            if command -v govulncheck >/dev/null; then (cd "$d" && govulncheck ./...) || fail=1; fi
+          done
+          # Rust: cargo-audit (offline baked DB) + cargo-deny when deny.toml exists, per Cargo.lock dir
+          for lock in $(git ls-files -- 'Cargo.lock' '*/Cargo.lock' 2>/dev/null | sort -u); do
+            d=$(dirname "$lock")
             if command -v cargo-audit >/dev/null; then
               cargo-audit audit --db "${RUSTSEC_DB_DIR:-/opt/security-dbs/rustsec-advisory-db}" --no-fetch \
-                --json > reports/cargo-audit.json || fail=1
+                --file "$lock" --json > reports/cargo-audit.json || fail=1
             fi
-            if [ -f deny.toml ] && command -v cargo-deny >/dev/null; then
-              cargo-deny check advisories bans sources licenses || fail=1
+            if [ -f "$d/deny.toml" ] && command -v cargo-deny >/dev/null; then
+              (cd "$d" && cargo-deny check advisories bans sources licenses) || fail=1
             fi
-          fi
-          # Node: lockfile-lint (integrity/hosts) + npm audit in full profile
-          if [ -f package-lock.json ]; then
+          done
+          # Node: lockfile-lint (integrity/hosts) + npm audit in full profile, per package-lock.json dir
+          for lock in $(git ls-files -- 'package-lock.json' '*/package-lock.json' 2>/dev/null | sort -u); do
+            d=$(dirname "$lock")
             if command -v lockfile-lint >/dev/null; then
-              lockfile-lint --path package-lock.json --type npm --allowed-hosts npm --validate-https --validate-integrity || fail=1
+              lockfile-lint --path "$lock" --type npm --allowed-hosts npm --validate-https --validate-integrity || fail=1
             fi
-            if [ "${{ inputs.profile }}" = "full" ] && [ -f package.json ]; then
-              npm audit --audit-level=high --json > reports/npm-audit.json || true
+            if [ "${{ inputs.profile }}" = "full" ] && [ -f "$d/package.json" ]; then
+              (cd "$d" && npm audit --audit-level=high --json > "$GITHUB_WORKSPACE/reports/npm-audit.json") || true
               python3 -c "import json,sys; d=json.load(open('reports/npm-audit.json')); sys.exit(1 if d.get('metadata',{}).get('vulnerabilities',{}).get('high',0)+d.get('metadata',{}).get('vulnerabilities',{}).get('critical',0)>0 else 0)" || fail=1
             fi
-          fi
+          done
           exit "$fail"
 
       - name: Malware tripwire (clamscan)
