@@ -174,33 +174,32 @@ jobs:
           OUT_LANG: ${{ steps.lang.outcome }}
           OUT_CLAMAV: ${{ steps.clamav.outcome }}
         run: |
-          count() { python3 - "$1" "$2" <<'PYEOF' 2>/dev/null || echo "?"
+          count() { python3 - "$1" <<'PYEOF' 2>/dev/null || echo "?"
           import json,sys
           try: d=json.load(open(sys.argv[1]))
-          except Exception: print("?"); sys.exit(0)
-          keys=sys.argv[2].split(",")
-          def get(o,ks):
-            for k in ks:
-              o=o.get(k,{}) if isinstance(o,dict) else {}
-            return o
-          r=d.get("results")
-          if isinstance(r,list): print(len(r)); sys.exit(0)
-          if isinstance(r,dict): print(len(r)); sys.exit(0)
-          n=0
-          for ks in [keys]:
-            v=get(d,[k for k in ks if k])
-            if isinstance(v,(int,float)): n+=v
-          print(n)
+          except Exception: print("n/a"); sys.exit(0)
+          if isinstance(d,list): print(len(d)); sys.exit(0)
+          if isinstance(d,dict):
+            for k in ("results","Results","findings","Issues","violations"):
+              v=d.get(k)
+              if isinstance(v,(list,dict)): print(len(v)); sys.exit(0)
+            # cargo-audit style: {"vulnerabilities": {"list": [...], "count": N}}
+            vuln=d.get("vulnerabilities")
+            if isinstance(vuln,dict):
+              lst=vuln.get("list")
+              if isinstance(lst,list): print(len(lst)); sys.exit(0)
+            print("n/a"); sys.exit(0)
+          print("n/a")
           PYEOF
           }
           {
             echo "| Scanner | Status | Findings (approx.) |"
             echo "|---|---|---|"
-            echo "| gitleaks | $OUT_GITLEAKS | $(count reports/gitleaks.json violations) |"
-            echo "| zizmor | $OUT_ZIZMOR | $(count reports/zizmor.json findings) |"
-            echo "| opengrep | $OUT_OPENGREP | $(count reports/opengrep.json results) |"
-            echo "| trivy | $OUT_TRIVY | $(count reports/trivy.json Results) |"
-            echo "| osv-scanner | $OUT_OSV | $(count reports/osv.json results) |"
+            echo "| gitleaks | $OUT_GITLEAKS | $(count reports/gitleaks.json) |"
+            echo "| zizmor | $OUT_ZIZMOR | $(count reports/zizmor.json) |"
+            echo "| opengrep | $OUT_OPENGREP | $(count reports/opengrep.json) |"
+            echo "| trivy | $OUT_TRIVY | $(count reports/trivy.json) |"
+            echo "| osv-scanner | $OUT_OSV | $(count reports/osv.json) |"
             echo "| language checks | $OUT_LANG | see reports/ |"
             echo "| clamscan | $OUT_CLAMAV | see reports/clamscan.txt |"
           } >> "$GITHUB_STEP_SUMMARY"
