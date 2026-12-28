@@ -3,6 +3,10 @@ name: security-scan
 # Reusable security scan for private repos. Private repos cannot use
 # GitHub's SARIF/code-scanning uploads for third-party tools, so results go
 # to $GITHUB_STEP_SUMMARY + job artifacts, and failures gate via exit code.
+# Scanner steps never exit non-zero on findings: they record their exit
+# code in reports/outcomes.txt and the summary step gates on that, so a
+# scan with findings produces no per-step failure annotations (the
+# summary step emits a single ::error:: only when actually gating).
 # Call it from a private repo with:
 #   uses: NextGenContributions/self-hosted-runner-image/.github/workflows/security-scan.yml@v1
 
@@ -52,25 +56,26 @@ jobs:
 
       - name: Secrets (gitleaks)
         id: gitleaks
-        continue-on-error: true
         run: |
           mkdir -p reports
-          command -v gitleaks >/dev/null || { echo "gitleaks not in image; skipping"; exit 0; }
-          gitleaks detect --source . --report-format json --report-path reports/gitleaks.json --exit-code 1
+          if ! command -v gitleaks >/dev/null; then echo "gitleaks=skipped" >> reports/outcomes.txt; exit 0; fi
+          ec=0; gitleaks detect --source . --report-format json --report-path reports/gitleaks.json --exit-code 1 || ec=$?
+          echo "gitleaks=$ec" >> reports/outcomes.txt
 
       - name: Workflow hardening (zizmor)
         id: zizmor
         if: hashFiles('.github/workflows/*.yml', '.github/workflows/*.yaml') != ''
-        continue-on-error: true
         run: |
-          command -v zizmor >/dev/null || { echo "zizmor not in image; skipping"; exit 0; }
-          zizmor --format json .github/workflows > reports/zizmor.json
+          mkdir -p reports
+          if ! command -v zizmor >/dev/null; then echo "zizmor=skipped" >> reports/outcomes.txt; exit 0; fi
+          ec=0; zizmor --format json .github/workflows > reports/zizmor.json || ec=$?
+          echo "zizmor=$ec" >> reports/outcomes.txt
 
       - name: SAST (opengrep)
         id: opengrep
-        continue-on-error: true
         run: |
-          command -v opengrep >/dev/null || { echo "opengrep not in image; skipping"; exit 0; }
+          mkdir -p reports
+          if ! command -v opengrep >/dev/null; then echo "opengrep=skipped" >> reports/outcomes.txt; exit 0; fi
           # The baked ruleset root contains non-rule YAML (stats/, templates),
           # so scan with the per-language subdirs that match this repo.
           rules="${OPENGREP_RULES_DIR:-/opt/security-dbs/opengrep-rules}"
@@ -81,106 +86,115 @@ jobs:
           [ "${#configs[@]}" -eq 0 ] && configs+=(--config "$rules")
           opengrep scan "${configs[@]}" \
             --json --output reports/opengrep.json --error . || true
-          # opengrep exits 1 on findings with --error; surface via summary counts
-          python3 -c "import json,sys; d=json.load(open('reports/opengrep.json')); sys.exit(1 if d.get('results') else 0)"
+          # opengrep exits 1 on findings with --error; record, don't fail the step
+          ec=0; python3 -c "import json,sys; d=json.load(open('reports/opengrep.json')); sys.exit(1 if d.get('results') else 0)" || ec=$?
+          echo "opengrep=$ec" >> reports/outcomes.txt
 
       - name: Dependencies, IaC & secrets (trivy)
         id: trivy
         if: inputs.profile == 'full'
-        continue-on-error: true
         env:
           TRIVY_SEVERITY: ${{ inputs.trivy-severity }}
           OFFLINE_DB: ${{ inputs.offline-db }}
         run: |
           mkdir -p reports
-          command -v trivy >/dev/null || { echo "trivy not in image; skipping"; exit 0; }
+          if ! command -v trivy >/dev/null; then echo "trivy=skipped" >> reports/outcomes.txt; exit 0; fi
           args=(fs --scanners vuln,misconfig,secret --severity "$TRIVY_SEVERITY"
                 --format json --output reports/trivy.json --exit-code 1)
           [ "$OFFLINE_DB" = "true" ] && args+=(--skip-db-update)
-          trivy "${args[@]}" .
+          ec=0; trivy "${args[@]}" . || ec=$?
+          echo "trivy=$ec" >> reports/outcomes.txt
 
       - name: Dependency CVEs (osv-scanner)
         id: osv
         if: inputs.profile == 'full'
-        continue-on-error: true
         run: |
           mkdir -p reports
-          command -v osv-scanner >/dev/null || { echo "osv-scanner not in image; skipping"; exit 0; }
+          if ! command -v osv-scanner >/dev/null; then echo "osv=skipped" >> reports/outcomes.txt; exit 0; fi
           osv-scanner scan source -r . --format json --output reports/osv.json || true
           osv-scanner scan source -r . --format html --output reports/osv-report.html || true
-          python3 -c "import json,sys; d=json.load(open('reports/osv.json')); sys.exit(1 if d.get('results') else 0)"
+          ec=0; python3 -c "import json,sys; d=json.load(open('reports/osv.json')); sys.exit(1 if d.get('results') else 0)" || ec=$?
+          echo "osv=$ec" >> reports/outcomes.txt
 
       - name: Language-specific checks (python/go/rust/node, auto-detected)
         id: lang
-        continue-on-error: true
         run: |
           set -u
           mkdir -p reports
-          fail=0
+          record() { echo "$1=$2" >> reports/outcomes.txt; }
           # Python: ruff (bandit ruleset S) + bandit
           if [ -n "$(git ls-files '*.py')" ] || [ -f pyproject.toml ] || [ -f requirements.txt ]; then
-            if command -v ruff >/dev/null; then ruff check --select S --output-format json . > reports/ruff.json 2>/dev/null || fail=1; fi
-            if command -v bandit >/dev/null; then bandit -r . -f json -o reports/bandit.json -ll || fail=1; fi
+            if command -v ruff >/dev/null; then ec=0; ruff check --select S --output-format json . > reports/ruff.json 2>/dev/null || ec=$?; record ruff $ec; fi
+            if command -v bandit >/dev/null; then ec=0; bandit -r . -f json -o reports/bandit.json -ll || ec=$?; record bandit $ec; fi
           fi
           # Go: gosec + govulncheck in every module dir (root or nested)
+          o_gosec=0; o_govuln=0; found_go=0
           for mod in $(git ls-files -- 'go.mod' '*/go.mod' 2>/dev/null | sort -u); do
-            d=$(dirname "$mod")
-            if command -v gosec >/dev/null; then (cd "$d" && gosec -fmt json -out "$GITHUB_WORKSPACE/reports/gosec.json" ./...) || fail=1; fi
-            if command -v govulncheck >/dev/null; then (cd "$d" && govulncheck ./...) || fail=1; fi
+            found_go=1; d=$(dirname "$mod")
+            if command -v gosec >/dev/null; then (cd "$d" && gosec -fmt json -out "$GITHUB_WORKSPACE/reports/gosec.json" ./...) || o_gosec=1; fi
+            if command -v govulncheck >/dev/null; then (cd "$d" && govulncheck ./...) || o_govuln=1; fi
           done
+          if [ "$found_go" = 1 ]; then record gosec $o_gosec; record govulncheck $o_govuln; fi
           # Rust: cargo-audit (offline baked DB) + cargo-deny when deny.toml exists, per Cargo.lock dir
+          o_audit=0; o_deny=0; found_rust=0
           for lock in $(git ls-files -- 'Cargo.lock' '*/Cargo.lock' 2>/dev/null | sort -u); do
-            d=$(dirname "$lock")
+            found_rust=1; d=$(dirname "$lock")
             if command -v cargo-audit >/dev/null; then
-              cargo-audit audit --db "${RUSTSEC_DB_DIR:-/opt/security-dbs/rustsec-advisory-db}" --no-fetch \
-                --file "$lock" --json > reports/cargo-audit.json || fail=1
+              ec=0; cargo-audit audit --db "${RUSTSEC_DB_DIR:-/opt/security-dbs/rustsec-advisory-db}" --no-fetch \
+                --file "$lock" --json > reports/cargo-audit.json || ec=$?
+              [ "$ec" != 0 ] && o_audit=1
             fi
             if [ -f "$d/deny.toml" ] && command -v cargo-deny >/dev/null; then
-              (cd "$d" && cargo-deny check advisories bans sources licenses) || fail=1
+              (cd "$d" && cargo-deny check advisories bans sources licenses) || o_deny=1
             fi
           done
+          if [ "$found_rust" = 1 ]; then record cargo-audit $o_audit; record cargo-deny $o_deny; fi
           # Node: lockfile-lint (integrity/hosts) + npm audit in full profile, per package-lock.json dir
+          o_lint=0; o_npm=0; found_node=0; found_npm=0
           for lock in $(git ls-files -- 'package-lock.json' '*/package-lock.json' 2>/dev/null | sort -u); do
-            d=$(dirname "$lock")
+            found_node=1; d=$(dirname "$lock")
             if command -v lockfile-lint >/dev/null; then
-              lockfile-lint --path "$lock" --type npm --allowed-hosts npm --validate-https --validate-integrity >> reports/lockfile-lint.txt 2>&1 || fail=1
+              lockfile-lint --path "$lock" --type npm --allowed-hosts npm --validate-https --validate-integrity >> reports/lockfile-lint.txt 2>&1 || o_lint=1
             fi
             if [ "${{ inputs.profile }}" = "full" ] && [ -f "$d/package.json" ]; then
+              found_npm=1
               (cd "$d" && npm audit --audit-level=high --json > "$GITHUB_WORKSPACE/reports/npm-audit.json") || true
-              python3 -c "import json,sys; d=json.load(open('reports/npm-audit.json')); sys.exit(1 if d.get('metadata',{}).get('vulnerabilities',{}).get('high',0)+d.get('metadata',{}).get('vulnerabilities',{}).get('critical',0)>0 else 0)" || fail=1
+              ec=0; python3 -c "import json,sys; d=json.load(open('reports/npm-audit.json')); sys.exit(1 if d.get('metadata',{}).get('vulnerabilities',{}).get('high',0)+d.get('metadata',{}).get('vulnerabilities',{}).get('critical',0)>0 else 0)" || ec=$?
+              [ "$ec" != 0 ] && o_npm=1
             fi
           done
-          exit "$fail"
+          if [ "$found_node" = 1 ]; then record lockfile-lint $o_lint; fi
+          if [ "$found_npm" = 1 ]; then record npm-audit $o_npm; fi
 
       - name: Malware tripwire (clamscan)
         id: clamav
         if: inputs.profile == 'full'
-        continue-on-error: true
         run: |
-          command -v clamscan >/dev/null || { echo "clamscan not in image; skipping"; exit 0; }
+          mkdir -p reports
+          if ! command -v clamscan >/dev/null; then echo "clamav=skipped" >> reports/outcomes.txt; exit 0; fi
           clamscan --database="${CLAMAV_DB_DIR:-/opt/security-dbs/clamav}" \
             --recursive --infected --exclude-dir='^\.git' . | tee reports/clamscan.txt || true
           # Clean only when clamscan itself reported zero infected files;
-          # any infection (or a clamscan error) fails this step.
-          grep -q "Infected files: 0" reports/clamscan.txt
+          # record the outcome instead of failing the step (no annotation).
+          ec=0; grep -q "Infected files: 0" reports/clamscan.txt || ec=1
+          echo "clamav=$ec" >> reports/outcomes.txt
 
       - name: Summary & artifacts
         if: always()
         env:
           FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
-          OUT_GITLEAKS: ${{ steps.gitleaks.outcome }}
-          OUT_ZIZMOR: ${{ steps.zizmor.outcome }}
-          OUT_OPENGREP: ${{ steps.opengrep.outcome }}
-          OUT_TRIVY: ${{ steps.trivy.outcome }}
-          OUT_OSV: ${{ steps.osv.outcome }}
-          OUT_LANG: ${{ steps.lang.outcome }}
-          OUT_CLAMAV: ${{ steps.clamav.outcome }}
         run: |
+          oc() { v=$(grep -E "^$1=" reports/outcomes.txt 2>/dev/null | tail -1 | cut -d= -f2-); case "$v" in 0) echo success;; ""|skipped) echo skipped;; *) echo failure;; esac; }
+          oc_any() { r=skipped; for k in "$@"; do st=$(oc "$k"); [ "$st" = failure ] && { echo failure; return; }; [ "$st" = success ] && r=success; done; echo "$r"; }
           count() { python3 - "$1" <<'PYEOF' 2>/dev/null || echo "?"
           import json,sys
           try: d=json.load(open(sys.argv[1]))
           except Exception: print("n/a"); sys.exit(0)
           if isinstance(d,list): print(len(d)); sys.exit(0)
+          if isinstance(d,dict) and isinstance(d.get("Results"),list):
+            print(sum(len(x.get("Vulnerabilities") or [])+len(x.get("Misconfigurations") or []) for x in d["Results"] if isinstance(x,dict))); sys.exit(0)
+          if isinstance(d,dict) and isinstance(d.get("results"),list) and d["results"] and "packages" in d["results"][0]:
+            print(sum(len(pk.get("vulnerabilities") or []) for r in d["results"] for pk in (r.get("packages") or []))); sys.exit(0)
           if isinstance(d,dict):
             for k in ("results","Results","findings","Issues","violations"):
               v=d.get(k)
@@ -205,22 +219,197 @@ jobs:
           {
             echo "| Scanner | Status | Findings (approx.) |"
             echo "|---|---|---|"
-            echo "| gitleaks | $OUT_GITLEAKS | $(count reports/gitleaks.json) |"
-            echo "| zizmor | $OUT_ZIZMOR | $(count reports/zizmor.json) |"
-            echo "| opengrep | $OUT_OPENGREP | $(count reports/opengrep.json) |"
-            echo "| trivy | $OUT_TRIVY | $(count reports/trivy.json) |"
-            echo "| osv-scanner | $OUT_OSV | $(count reports/osv.json) |"
-            echo "| bandit (python) | $OUT_LANG | $(count reports/bandit.json) |"
-            echo "| ruff S-rules (python) | $OUT_LANG | $(count reports/ruff.json) |"
-            echo "| gosec/govulncheck (go) | $OUT_LANG | $(count reports/gosec.json) |"
-            echo "| cargo-audit (rust) | $OUT_LANG | $(count reports/cargo-audit.json) |"
-            echo "| lockfile-lint/npm (node) | $OUT_LANG | $(count_npm reports/npm-audit.json) npm high+critical |"
-            echo "| clamscan | $OUT_CLAMAV | $(grep -c 'FOUND' reports/clamscan.txt 2>/dev/null || echo n/a) |"
+            echo "| gitleaks | $(oc gitleaks) | $(count reports/gitleaks.json) |"
+            echo "| zizmor | $(oc zizmor) | $(count reports/zizmor.json) |"
+            echo "| opengrep | $(oc opengrep) | $(count reports/opengrep.json) |"
+            echo "| trivy | $(oc trivy) | $(count reports/trivy.json) |"
+            echo "| osv-scanner | $(oc osv) | $(count reports/osv.json) |"
+            echo "| bandit (python) | $(oc bandit) | $(count reports/bandit.json) |"
+            echo "| ruff S-rules (python) | $(oc ruff) | $(count reports/ruff.json) |"
+            echo "| gosec/govulncheck (go) | $(oc_any gosec govulncheck) | $(count reports/gosec.json) |"
+            echo "| cargo-audit/cargo-deny (rust) | $(oc_any cargo-audit cargo-deny) | $(count reports/cargo-audit.json) |"
+            echo "| lockfile-lint/npm (node) | $(oc_any lockfile-lint npm-audit) | $(count_npm reports/npm-audit.json) npm high+critical |"
+            echo "| clamscan | $(oc clamav) | $(grep -c 'FOUND' reports/clamscan.txt 2>/dev/null || echo n/a) |"
           } >> "$GITHUB_STEP_SUMMARY"
-          failed=0
-          for o in "$OUT_GITLEAKS" "$OUT_ZIZMOR" "$OUT_OPENGREP" "$OUT_TRIVY" "$OUT_OSV" "$OUT_LANG" "$OUT_CLAMAV"; do
-            [ "$o" = "failure" ] && failed=1
-          done
+          # Findings detail (capped per scanner; whole summary stays
+          # well under GitHub's 1 MiB per-step summary limit).
+          python3 - reports <<'PYEOF' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          import json, pathlib, re, sys
+
+          R = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "reports")
+          MAX_PER = 10
+          MAX_LINE = 220
+
+          def load(name):
+              try:
+                  return json.load(open(R / name))
+              except Exception:
+                  return None
+
+          def text(name):
+              try:
+                  return (R / name).read_text(errors="replace")
+              except Exception:
+                  return ""
+
+          def clean(s, n=140):
+              s = re.sub(r"\s+", " ", str(s or "")).replace("|", "\\|")
+              return s[:n] + ("…" if len(s) > n else "")
+
+          def rel(path):
+              try:
+                  return str(pathlib.Path(path).resolve().relative_to(pathlib.Path.cwd()))
+              except Exception:
+                  return str(path)
+          def bullet(s):
+              s = s.replace("\n", " ")
+              return s[:MAX_LINE] + ("…" if len(s) > MAX_LINE else "")
+
+          sections = []
+
+          def add(title, items):
+              items = [i for i in items if i]
+              if not items:
+                  return
+              lines = [f"### {title} — {len(items)} shown" if len(items) >= MAX_PER else f"### {title}"]
+              for it in items[:MAX_PER]:
+                  lines.append(f"- {bullet(it)}")
+              if len(items) > MAX_PER:
+                  lines.append(f"- …and {len(items) - MAX_PER} more (see artifact)")
+              sections.append("\n".join(lines))
+
+          # gitleaks: top-level list
+          d = load("gitleaks.json")
+          if isinstance(d, list) and d:
+              add("Secrets (gitleaks)", [
+                  f"`{x.get('RuleID','?')}` `{x.get('File','?')}:{x.get('StartLine','?')}` — {clean(x.get('Description',''))}"
+                  for x in d if isinstance(x, dict)])
+
+          # zizmor: top-level list
+          d = load("zizmor.json")
+          if isinstance(d, list) and d:
+              items = []
+              for x in d:
+                  if not isinstance(x, dict):
+                      continue
+                  loc = ""
+                  try:
+                      loc = x["locations"][0]["symbolic"]["key"]["Local"]["verbatim_path"]
+                  except Exception:
+                      pass
+                  sev = (x.get("determinations") or {}).get("severity", "?")
+                  items.append(f"`{x.get('ident','?')}` [{sev}] `{loc}` — {clean(x.get('desc',''))}")
+              add("Workflow hardening (zizmor)", items)
+
+          # opengrep
+          d = load("opengrep.json")
+          if isinstance(d, dict) and d.get("results"):
+              items = []
+              for x in d["results"]:
+                  loc = x.get("path", "?")
+                  line = ((x.get("start") or {}).get("line"), "")
+                  msg = clean(((x.get("extra") or {}).get("message", "")), 120)
+                  sev = (x.get("extra") or {}).get("severity", "?")
+                  items.append(f"`{x.get('check_id','?')}` [{sev}] `{rel(loc)}:{line[0]}` — {msg}")
+              add("SAST (opengrep)", items)
+
+          # trivy
+          d = load("trivy.json")
+          if isinstance(d, dict) and d.get("Results"):
+              items = []
+              for res in d["Results"]:
+                  for v in res.get("Vulnerabilities") or []:
+                      items.append(f"`{v.get('VulnerabilityID','?')}` [{v.get('Severity','?')}] {v.get('PkgName','?')} {v.get('InstalledVersion','?')} — {clean(v.get('Title',''),110)}")
+                  for m in res.get("Misconfigurations") or []:
+                      items.append(f"`{m.get('ID','?')}` [{m.get('Severity','?')}] `{res.get('Target','?')}` — {clean(m.get('Title',''),110)}")
+              add("Dependencies/IaC/secrets (trivy)", items)
+
+          # osv-scanner
+          d = load("osv.json")
+          if isinstance(d, dict) and d.get("results"):
+              items = []
+              for res in d["results"]:
+                  for pkg in res.get("packages") or []:
+                      name = (pkg.get("package") or {}).get("name", "?")
+                      eco = (pkg.get("package") or {}).get("ecosystem", "?")
+                      for v in pkg.get("vulnerabilities") or []:
+                          items.append(f"`{v.get('id','?')}` [{eco}] {name} — {clean(v.get('summary') or v.get('details',''),110)}")
+              add("Dependency CVEs (osv-scanner)", items)
+
+          # bandit
+          d = load("bandit.json")
+          if isinstance(d, dict) and d.get("results"):
+              add("Bandit (python)", [
+                  f"`{x.get('test_id') or x.get('test_name') or x.get('issue_name','?')}` [{x.get('issue_severity','?')}] `{rel(x.get('filename','?'))}:{x.get('line_number','?')}` — {clean(x.get('issue_text',''),120)}"
+                  for x in d["results"]])
+
+          # ruff
+          d = load("ruff.json")
+          if isinstance(d, list) and d:
+              items = []
+              for x in d:
+                  loc = x.get("location") or {}
+                  items.append(f"`{x.get('code','?')}` `{rel(x.get('filename','?'))}:{loc.get('row','?')}` — {clean(x.get('message',''),120)}")
+              add("Ruff S-rules (python)", items)
+
+          # gosec
+          d = load("gosec.json")
+          if isinstance(d, dict) and d.get("Issues"):
+              add("gosec (go)", [
+                  f"`{x.get('rule_id','?')}` [{x.get('severity','?')}] `{rel(x.get('file','?'))}:{x.get('line','?')}` — {clean(x.get('details',''),120)}"
+                  for x in d["Issues"]])
+
+          # cargo-audit
+          d = load("cargo-audit.json")
+          if isinstance(d, dict):
+              lst = ((d.get("vulnerabilities") or {}).get("list")) or []
+              items = []
+              for x in lst:
+                  adv = x.get("advisory") or {}
+                  pkg = x.get("package") or {}
+                  items.append(f"`{adv.get('id','?')}` {pkg.get('name','?')} {pkg.get('version','?')} — {clean(adv.get('title',''),110)}")
+              add("cargo-audit (rust)", items)
+
+          # npm audit (high/critical packages with titles)
+          d = load("npm-audit.json")
+          if isinstance(d, dict) and d.get("vulnerabilities"):
+              items = []
+              for name, v in d["vulnerabilities"].items():
+                  if v.get("severity") not in ("high", "critical"):
+                      continue
+                  via = v.get("via") or []
+                  title = ""
+                  for entry in via:
+                      if isinstance(entry, dict) and entry.get("title"):
+                          title = entry["title"]
+                          break
+                  items.append(f"`{name}` [{v.get('severity')}] range {v.get('range','?')} — {clean(title,110)}")
+              add("npm audit (node)", items)
+
+          # lockfile-lint (text)
+          t = text("lockfile-lint.txt")
+          if t and "No issues detected" not in t:
+              items = [ln.strip() for ln in t.splitlines() if ln.strip() and "issues detected" not in ln.lower()]
+              add("lockfile-lint (node)", items)
+
+          # clamscan (text)
+          t = text("clamscan.txt")
+          if t:
+              items = [ln.strip() for ln in t.splitlines() if "FOUND" in ln]
+              add("Malware (clamscan)", items)
+
+          out = ""
+          if sections:
+              out = "\n<details><summary>Findings detail (first 10 per scanner; full reports in the artifact)</summary>\n\n"
+              out += "\n\n".join(sections)
+              out += "\n\n</details>\n"
+          # GitHub caps each step summary at 1 MiB; stay well under it.
+          raw = out.encode("utf-8", "replace")
+          if len(raw) > 900_000:
+              out = raw[:900_000].decode("utf-8", "ignore") + "\n\n…(truncated to fit the 1 MiB step-summary limit; see artifact)\n"
+          sys.stdout.write(out)
+          PYEOF
+          failed=$(awk -F= 'NF==2 && $2!="0" && $2!="skipped" {f=1} END{print f+0}' reports/outcomes.txt 2>/dev/null || echo 0)
           if [ "$failed" = 1 ] && [ "$FAIL_ON_FINDINGS" = "true" ]; then
             echo "::error::Security scan found issues (fail-on-findings=true)."
             exit 1
