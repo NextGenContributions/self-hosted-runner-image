@@ -1,0 +1,52 @@
+name: update-scanners
+
+# Weekly: bump pinned scanner versions + SHA256s in the Dockerfile and open
+# a PR. The image CI (docker-publish PR build) smoke-tests the result
+# before merge, so a broken upstream release never breaks the Sunday
+# release train.
+
+on:
+  schedule:
+    # Fridays, before the Sunday release.yml database refresh.
+    - cron: '17 2 * * 5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-scanners-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Update pinned scanner versions in Dockerfile
+        run: python3 scripts/update_scanner_pins.py
+      - name: Open PR if pins changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- Dockerfile; then
+            echo "No scanner pin changes."
+            exit 0
+          fi
+          branch="chore/update-scanners-$(date -u +%Y%m%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add Dockerfile
+          git commit -m "chore(scanners): update pinned security scanner versions"
+          git push --force-with-lease origin "$branch"
+          gh pr create \
+            --title "chore(scanners): update pinned security scanner versions" \
+            --body "Automated weekly bump of pinned scanner versions + SHA256 checksums in \`Dockerfile\` (scripts/update_scanner_pins.py). The PR CI builds both arches and smoke-tests every scanner as UID 1001 before merge." \
+            --base main --head "$branch" || \
+          gh pr edit "$branch" --title "chore(scanners): update pinned security scanner versions"

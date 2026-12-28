@@ -1,0 +1,220 @@
+name: security-scan
+
+# Reusable security scan for private repos. Private repos cannot use
+# GitHub's SARIF/code-scanning uploads for third-party tools, so results go
+# to $GITHUB_STEP_SUMMARY + job artifacts, and failures gate via exit code.
+# Call it from a private repo with:
+#   uses: NextGenContributions/self-hosted-runner-image/.github/workflows/security-scan.yml@v1
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'Runner label(s) to target (e.g. self-hosted).'
+        type: string
+        default: 'self-hosted'
+      profile:
+        description: 'pr = fast checks for every PR; full = everything incl. Trivy/OSV/ClamAV.'
+        type: string
+        default: 'pr'
+      fail-on-findings:
+        description: 'Fail the job when a scanner reports findings.'
+        type: boolean
+        default: true
+      trivy-severity:
+        description: 'Comma-separated Trivy severity threshold.'
+        type: string
+        default: 'HIGH,CRITICAL'
+      offline-db:
+        description: 'Use the baked-in weekly DBs (/opt/security-dbs) instead of downloading fresh ones.'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # gitleaks scans full git history
+
+      - name: Database info
+        run: |
+          {
+            echo "## Security scan (${{ inputs.profile }})"
+            echo ""
+            echo "Baked scanner DBs updated: \`$(cat /opt/security-dbs/UPDATED_AT 2>/dev/null || echo unknown)\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Secrets (gitleaks)
+        id: gitleaks
+        continue-on-error: true
+        run: |
+          mkdir -p reports
+          command -v gitleaks >/dev/null || { echo "gitleaks not in image; skipping"; exit 0; }
+          gitleaks detect --source . --report-format json --report-path reports/gitleaks.json --exit-code 1
+
+      - name: Workflow hardening (zizmor)
+        id: zizmor
+        if: hashFiles('.github/workflows/*.yml', '.github/workflows/*.yaml') != ''
+        continue-on-error: true
+        run: |
+          command -v zizmor >/dev/null || { echo "zizmor not in image; skipping"; exit 0; }
+          zizmor --format json .github/workflows > reports/zizmor.json
+
+      - name: SAST (opengrep)
+        id: opengrep
+        continue-on-error: true
+        run: |
+          command -v opengrep >/dev/null || { echo "opengrep not in image; skipping"; exit 0; }
+          # The baked ruleset root contains non-rule YAML (stats/, templates),
+          # so scan with the per-language subdirs that match this repo.
+          rules="${OPENGREP_RULES_DIR:-/opt/security-dbs/opengrep-rules}"
+          configs=()
+          for lang in python javascript typescript go rust java ruby php c cpp csharp kotlin swift scala bash dockerfile; do
+            [ -d "$rules/$lang" ] && configs+=(--config "$rules/$lang")
+          done
+          [ "${#configs[@]}" -eq 0 ] && configs+=(--config "$rules")
+          opengrep scan "${configs[@]}" \
+            --json --output reports/opengrep.json --error . || true
+          # opengrep exits 1 on findings with --error; surface via summary counts
+          python3 -c "import json,sys; d=json.load(open('reports/opengrep.json')); sys.exit(1 if d.get('results') else 0)"
+
+      - name: Dependencies, IaC & secrets (trivy)
+        id: trivy
+        if: inputs.profile == 'full'
+        continue-on-error: true
+        env:
+          TRIVY_SEVERITY: ${{ inputs.trivy-severity }}
+          OFFLINE_DB: ${{ inputs.offline-db }}
+        run: |
+          mkdir -p reports
+          command -v trivy >/dev/null || { echo "trivy not in image; skipping"; exit 0; }
+          args=(fs --scanners vuln,misconfig,secret --severity "$TRIVY_SEVERITY"
+                --format json --output reports/trivy.json --exit-code 1)
+          [ "$OFFLINE_DB" = "true" ] && args+=(--skip-db-update)
+          trivy "${args[@]}" .
+
+      - name: Dependency CVEs (osv-scanner)
+        id: osv
+        if: inputs.profile == 'full'
+        continue-on-error: true
+        run: |
+          mkdir -p reports
+          command -v osv-scanner >/dev/null || { echo "osv-scanner not in image; skipping"; exit 0; }
+          osv-scanner scan source -r . --format json --output reports/osv.json || true
+          osv-scanner scan source -r . --format html --output reports/osv-report.html || true
+          python3 -c "import json,sys; d=json.load(open('reports/osv.json')); sys.exit(1 if d.get('results') else 0)"
+
+      - name: Language-specific checks (python/go/rust/node, auto-detected)
+        id: lang
+        continue-on-error: true
+        run: |
+          set -u
+          mkdir -p reports
+          fail=0
+          # Python: ruff (bandit ruleset S) + bandit
+          if [ -n "$(git ls-files '*.py')" ] || [ -f pyproject.toml ] || [ -f requirements.txt ]; then
+            if command -v ruff >/dev/null; then ruff check --select S . || fail=1; fi
+            if command -v bandit >/dev/null; then bandit -r . -f json -o reports/bandit.json -ll || fail=1; fi
+          fi
+          # Go: gosec + govulncheck
+          if [ -f go.mod ]; then
+            if command -v gosec >/dev/null; then gosec -fmt json -out reports/gosec.json ./... || fail=1; fi
+            if command -v govulncheck >/dev/null; then govulncheck ./... || fail=1; fi
+          fi
+          # Rust: cargo-audit (offline baked DB) + cargo-deny when deny.toml exists
+          if [ -f Cargo.lock ]; then
+            if command -v cargo-audit >/dev/null; then
+              cargo-audit audit --db "${RUSTSEC_DB_DIR:-/opt/security-dbs/rustsec-advisory-db}" --no-fetch \
+                --json > reports/cargo-audit.json || fail=1
+            fi
+            if [ -f deny.toml ] && command -v cargo-deny >/dev/null; then
+              cargo-deny check advisories bans sources licenses || fail=1
+            fi
+          fi
+          # Node: lockfile-lint (integrity/hosts) + npm audit in full profile
+          if [ -f package-lock.json ]; then
+            if command -v lockfile-lint >/dev/null; then
+              lockfile-lint --path package-lock.json --type npm --allowed-hosts npm --validate-https --validate-integrity || fail=1
+            fi
+            if [ "${{ inputs.profile }}" = "full" ] && [ -f package.json ]; then
+              npm audit --audit-level=high --json > reports/npm-audit.json || true
+              python3 -c "import json,sys; d=json.load(open('reports/npm-audit.json')); sys.exit(1 if d.get('metadata',{}).get('vulnerabilities',{}).get('high',0)+d.get('metadata',{}).get('vulnerabilities',{}).get('critical',0)>0 else 0)" || fail=1
+            fi
+          fi
+          exit "$fail"
+
+      - name: Malware tripwire (clamscan)
+        id: clamav
+        if: inputs.profile == 'full'
+        continue-on-error: true
+        run: |
+          command -v clamscan >/dev/null || { echo "clamscan not in image; skipping"; exit 0; }
+          clamscan --database="${CLAMAV_DB_DIR:-/opt/security-dbs/clamav}" \
+            --recursive --infected --exclude-dir='^\.git' . | tee reports/clamscan.txt
+          ! grep -q "Infected files: 0" reports/clamscan.txt
+
+      - name: Summary & artifacts
+        if: always()
+        env:
+          FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+          OUT_GITLEAKS: ${{ steps.gitleaks.outcome }}
+          OUT_ZIZMOR: ${{ steps.zizmor.outcome }}
+          OUT_OPENGREP: ${{ steps.opengrep.outcome }}
+          OUT_TRIVY: ${{ steps.trivy.outcome }}
+          OUT_OSV: ${{ steps.osv.outcome }}
+          OUT_LANG: ${{ steps.lang.outcome }}
+          OUT_CLAMAV: ${{ steps.clamav.outcome }}
+        run: |
+          count() { python3 - "$1" "$2" <<'PYEOF' 2>/dev/null || echo "?"
+          import json,sys
+          try: d=json.load(open(sys.argv[1]))
+          except Exception: print("?"); sys.exit(0)
+          keys=sys.argv[2].split(",")
+          def get(o,ks):
+            for k in ks:
+              o=o.get(k,{}) if isinstance(o,dict) else {}
+            return o
+          r=d.get("results")
+          if isinstance(r,list): print(len(r)); sys.exit(0)
+          if isinstance(r,dict): print(len(r)); sys.exit(0)
+          n=0
+          for ks in [keys]:
+            v=get(d,[k for k in ks if k])
+            if isinstance(v,(int,float)): n+=v
+          print(n)
+          PYEOF
+          }
+          {
+            echo "| Scanner | Status | Findings (approx.) |"
+            echo "|---|---|---|"
+            echo "| gitleaks | $OUT_GITLEAKS | $(count reports/gitleaks.json violations) |"
+            echo "| zizmor | $OUT_ZIZMOR | $(count reports/zizmor.json findings) |"
+            echo "| opengrep | $OUT_OPENGREP | $(count reports/opengrep.json results) |"
+            echo "| trivy | $OUT_TRIVY | $(count reports/trivy.json Results) |"
+            echo "| osv-scanner | $OUT_OSV | $(count reports/osv.json results) |"
+            echo "| language checks | $OUT_LANG | see reports/ |"
+            echo "| clamscan | $OUT_CLAMAV | see reports/clamscan.txt |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          for o in "$OUT_GITLEAKS" "$OUT_ZIZMOR" "$OUT_OPENGREP" "$OUT_TRIVY" "$OUT_OSV" "$OUT_LANG" "$OUT_CLAMAV"; do
+            [ "$o" = "failure" ] && failed=1
+          done
+          if [ "$failed" = 1 ] && [ "$FAIL_ON_FINDINGS" = "true" ]; then
+            echo "::error::Security scan found issues (fail-on-findings=true)."
+            exit 1
+          fi
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports-${{ inputs.profile }}
+          path: reports/
+          retention-days: 14
+          if-no-files-found: ignore
