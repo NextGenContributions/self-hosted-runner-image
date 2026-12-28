@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.0] - 2026-12-28
+
+### Changed
+
+- Merge pull request #2 from NextGenContributions/fix/workflow-tag-publishing
+- fix(ci): don't publish an image for the v1 workflow alias tag
+
+
 ## [1.0.3] - 2026-12-27
 
 ### Changed
