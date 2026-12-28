@@ -143,7 +143,7 @@ jobs:
           for lock in $(git ls-files -- 'package-lock.json' '*/package-lock.json' 2>/dev/null | sort -u); do
             d=$(dirname "$lock")
             if command -v lockfile-lint >/dev/null; then
-              lockfile-lint --path "$lock" --type npm --allowed-hosts npm --validate-https --validate-integrity || fail=1
+              lockfile-lint --path "$lock" --type npm --allowed-hosts npm --validate-https --validate-integrity >> reports/lockfile-lint.txt 2>&1 || fail=1
             fi
             if [ "${{ inputs.profile }}" = "full" ] && [ -f "$d/package.json" ]; then
               (cd "$d" && npm audit --audit-level=high --json > "$GITHUB_WORKSPACE/reports/npm-audit.json") || true
@@ -194,6 +194,14 @@ jobs:
           print("n/a")
           PYEOF
           }
+          count_npm() { python3 - "$1" <<'PYEOF' 2>/dev/null || echo "n/a"
+          import json,sys
+          try: d=json.load(open(sys.argv[1]))
+          except Exception: print("n/a"); sys.exit(0)
+          v=d.get("metadata",{}).get("vulnerabilities",{})
+          print(int(v.get("high",0))+int(v.get("critical",0)))
+          PYEOF
+          }
           {
             echo "| Scanner | Status | Findings (approx.) |"
             echo "|---|---|---|"
@@ -206,7 +214,7 @@ jobs:
             echo "| ruff S-rules (python) | $OUT_LANG | $(count reports/ruff.json) |"
             echo "| gosec/govulncheck (go) | $OUT_LANG | $(count reports/gosec.json) |"
             echo "| cargo-audit (rust) | $OUT_LANG | $(count reports/cargo-audit.json) |"
-            echo "| lockfile-lint/npm (node) | $OUT_LANG | see reports/ |"
+            echo "| lockfile-lint/npm (node) | $OUT_LANG | $(count_npm reports/npm-audit.json) npm high+critical |"
             echo "| clamscan | $OUT_CLAMAV | $(grep -c 'FOUND' reports/clamscan.txt 2>/dev/null || echo n/a) |"
           } >> "$GITHUB_STEP_SUMMARY"
           failed=0
