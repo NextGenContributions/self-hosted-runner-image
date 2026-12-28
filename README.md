@@ -28,6 +28,11 @@ commits. Manual releases: `workflow_dispatch` with a bump choice.
 Consumers should pin the major-minor tag (e.g. `:1.0`) and pull it during
 their own maintenance window, pruning superseded tags afterwards.
 
+The moving major tag `v1` is a *workflow-only* alias
+(`uses: …/security-scan.yml@v1`); it is not an image release tag and must
+not publish a package version. Only full SemVer tags (`v1.0.4`, …) trigger
+image publishes. Move `v1` onto each new release commit.
+
 ## Using it
 
 ```bash
