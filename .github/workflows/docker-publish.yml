@@ -36,6 +36,8 @@ jobs:
       ref: ${{ inputs.ref || github.sha }}
       platforms: linux/amd64,linux/arm64
       push: true
+      build-args: |
+        SECURITY_DB_REFRESH=${{ inputs.version != '' && format('release-{0}-{1}', inputs.version, github.run_id) || github.run_id }}
       # Each release starts with a fresh package-install cache.
       cache-scope: ${{ inputs.version != '' && format('release-{0}', inputs.version) || format('build-{0}', github.sha) }}
       tags: |
@@ -51,7 +53,7 @@ jobs:
         type=raw,value=latest,enable={{is_default_branch}}
       test-command: |
         set -euo pipefail
-        for tool in git gh jq yq python3 node go docker tar gzip; do
+        for tool in git gh jq yq python3 node go docker tar gzip opengrep trivy osv-scanner gitleaks zizmor clamscan bandit ruff govulncheck gosec cargo-audit cargo-deny lockfile-lint; do
           docker run --rm --entrypoint bash "$IMAGE" -c "command -v $tool" >/dev/null \
             || { echo "::error::$tool missing from linux/${EXPECTED_ARCH}"; exit 1; }
         done
@@ -61,4 +63,59 @@ jobs:
           yq --version | grep -q mikefarah
           docker buildx version >/dev/null
           python3 --version; node --version; go version
+          opengrep --version >/dev/null
+          trivy --version >/dev/null && trivy fs --skip-db-update --exit-code 0 /tmp >/dev/null
+          osv-scanner --version >/dev/null
+          gitleaks version >/dev/null
+          zizmor --version >/dev/null
+          clamscan --version >/dev/null && test -f "$CLAMAV_DB_DIR/main.cvd" || test -f "$CLAMAV_DB_DIR/main.cld" || test -f "$CLAMAV_DB_DIR/daily.cvd" || test -f "$CLAMAV_DB_DIR/daily.cld"
+          bandit --version >/dev/null; ruff --version >/dev/null
+          govulncheck -version >/dev/null 2>&1 || govulncheck --version >/dev/null 2>&1 || true
+          gosec -version >/dev/null 2>&1 || gosec --version >/dev/null
+          cargo-audit --version >/dev/null; cargo-deny --version >/dev/null
+          test -d "$RUSTSEC_DB_DIR/crates"
+          lockfile-lint --version >/dev/null; npm --version >/dev/null
+          cat /opt/security-dbs/UPDATED_AT
         '
+
+  pr-verify:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux/amd64, runner: ubuntu-24.04, arch: amd64 }
+          - { platform: linux/arm64, runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Build (${{ matrix.platform }})
+        run: |
+          docker buildx build --platform ${{ matrix.platform }} --load \
+            --build-arg SECURITY_DB_REFRESH=pr-${{ github.run_id }} \
+            -t self-hosted-runner-image:pr-${{ matrix.arch }} .
+      - name: Smoke test scanners as runner (UID 1001, caps dropped)
+        run: |
+          set -euo pipefail
+          img="self-hosted-runner-image:pr-${{ matrix.arch }}"
+          docker run --rm "$img" true
+          docker run --rm --cap-drop=ALL --security-opt no-new-privileges:true \
+            --entrypoint bash "$img" -c '
+              set -euo pipefail
+              [ "$(id -u)" = "1001" ]
+              for t in opengrep trivy osv-scanner gitleaks zizmor clamscan bandit ruff govulncheck gosec cargo-audit cargo-deny lockfile-lint; do command -v "$t" >/dev/null; done
+              opengrep --version >/dev/null
+              trivy fs --skip-db-update --exit-code 0 /tmp >/dev/null
+              osv-scanner --version >/dev/null
+              gitleaks version >/dev/null
+              zizmor --version >/dev/null
+              clamscan --version >/dev/null
+              test -f "$CLAMAV_DB_DIR/main.cvd" || test -f "$CLAMAV_DB_DIR/main.cld" || test -f "$CLAMAV_DB_DIR/daily.cvd" || test -f "$CLAMAV_DB_DIR/daily.cld"
+              test -d "$RUSTSEC_DB_DIR/crates"
+              cat /opt/security-dbs/UPDATED_AT
+            '
