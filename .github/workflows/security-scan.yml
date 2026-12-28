@@ -216,19 +216,47 @@ jobs:
           print(int(v.get("high",0))+int(v.get("critical",0)))
           PYEOF
           }
+          breakdown() { python3 - "$1" "$2" <<'PYEOF' 2>/dev/null || true
+          import json,sys,collections
+          try: d=json.load(open(sys.argv[1]))
+          except Exception: sys.exit(0)
+          kind=sys.argv[2]; sev=[]
+          if kind=="trivy" and isinstance(d,dict):
+            for r in d.get("Results") or []:
+              sev += [v.get("Severity") for v in r.get("Vulnerabilities") or []]
+              sev += [v.get("Severity") for v in r.get("Misconfigurations") or []]
+          elif kind=="opengrep" and isinstance(d,dict):
+            sev=[(x.get("extra") or {}).get("severity") for x in d.get("results") or []]
+          elif kind=="bandit" and isinstance(d,dict):
+            sev=[x.get("issue_severity") for x in d.get("results") or []]
+          elif kind=="gosec" and isinstance(d,dict):
+            sev=[x.get("severity") for x in d.get("Issues") or []]
+          elif kind=="zizmor" and isinstance(d,list):
+            sev=[(x.get("determinations") or {}).get("severity") for x in d if isinstance(x,dict)]
+          elif kind=="npm" and isinstance(d,dict):
+            v=d.get("metadata",{}).get("vulnerabilities",{})
+            sev=["HIGH"]*int(v.get("high",0))+["CRITICAL"]*int(v.get("critical",0))
+          sev=[str(x).upper() for x in sev if x]
+          if not sev: sys.exit(0)
+          order={"CRITICAL":0,"HIGH":1,"MEDIUM":2,"MODERATE":2,"LOW":3,"ERROR":0,"WARNING":1,"INFO":2}
+          c=collections.Counter(sev)
+          parts=[f"{n} {k}" for k,n in sorted(c.items(), key=lambda kv:(order.get(kv[0],9), kv[0]))]
+          print("(" + ", ".join(parts) + ")")
+          PYEOF
+          }
           {
             echo "| Scanner | Status | Findings (approx.) |"
             echo "|---|---|---|"
             echo "| gitleaks | $(oc gitleaks) | $(count reports/gitleaks.json) |"
-            echo "| zizmor | $(oc zizmor) | $(count reports/zizmor.json) |"
-            echo "| opengrep | $(oc opengrep) | $(count reports/opengrep.json) |"
-            echo "| trivy | $(oc trivy) | $(count reports/trivy.json) |"
+            echo "| zizmor | $(oc zizmor) | $(count reports/zizmor.json) $(breakdown reports/zizmor.json zizmor) |"
+            echo "| opengrep | $(oc opengrep) | $(count reports/opengrep.json) $(breakdown reports/opengrep.json opengrep) |"
+            echo "| trivy | $(oc trivy) | $(count reports/trivy.json) $(breakdown reports/trivy.json trivy) |"
             echo "| osv-scanner | $(oc osv) | $(count reports/osv.json) |"
-            echo "| bandit (python) | $(oc bandit) | $(count reports/bandit.json) |"
+            echo "| bandit (python) | $(oc bandit) | $(count reports/bandit.json) $(breakdown reports/bandit.json bandit) |"
             echo "| ruff S-rules (python) | $(oc ruff) | $(count reports/ruff.json) |"
-            echo "| gosec/govulncheck (go) | $(oc_any gosec govulncheck) | $(count reports/gosec.json) |"
+            echo "| gosec/govulncheck (go) | $(oc_any gosec govulncheck) | $(count reports/gosec.json) $(breakdown reports/gosec.json gosec) |"
             echo "| cargo-audit/cargo-deny (rust) | $(oc_any cargo-audit cargo-deny) | $(count reports/cargo-audit.json) |"
-            echo "| lockfile-lint/npm (node) | $(oc_any lockfile-lint npm-audit) | $(count_npm reports/npm-audit.json) npm high+critical |"
+            echo "| lockfile-lint/npm (node) | $(oc_any lockfile-lint npm-audit) | $(count_npm reports/npm-audit.json) $(breakdown reports/npm-audit.json npm) |"
             echo "| clamscan | $(oc clamav) | $(grep -c 'FOUND' reports/clamscan.txt 2>/dev/null || echo n/a) |"
           } >> "$GITHUB_STEP_SUMMARY"
           # Findings detail (capped per scanner; whole summary stays
@@ -237,7 +265,7 @@ jobs:
           import json, pathlib, re, sys
 
           R = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "reports")
-          MAX_PER = 10
+          MAX_PER = 50
           MAX_LINE = 220
 
           def load(name):
@@ -400,7 +428,7 @@ jobs:
 
           out = ""
           if sections:
-              out = "\n<details><summary>Findings detail (first 10 per scanner; full reports in the artifact)</summary>\n\n"
+              out = "\n<details><summary>Findings detail (first 50 per scanner; full reports in the artifact)</summary>\n\n"
               out += "\n\n".join(sections)
               out += "\n\n</details>\n"
           # GitHub caps each step summary at 1 MiB; stay well under it.
