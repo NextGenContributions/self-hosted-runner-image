@@ -2,7 +2,15 @@ name: docker-publish
 
 on:
   workflow_dispatch:
+  # PRs touching only non-image files (e.g. security-scan.yml) skip the
+  # arch image builds entirely; the publish job never ran on PRs anyway.
   pull_request:
+    paths:
+      - Dockerfile
+      - container-entrypoint.sh
+      - .github/workflows/docker-publish.yml
+      - VERSION
+      - CHANGELOG.md
   push:
     branches: [main]
     tags: ['v*.*.*']
