@@ -18,11 +18,11 @@ on:
         type: string
         default: 'self-hosted'
       profile:
-        description: 'pr = fast checks for every PR; full = everything incl. Trivy/OSV/ClamAV.'
+        description: 'lite = fast checks (gitleaks, zizmor, opengrep, language scanners); full = adds Trivy/OSV/npm-audit/ClamAV. (Deprecated alias: pr -> lite.)'
         type: string
-        default: 'pr'
+        default: 'lite'
       scan-scope:
-        description: 'auto = diff on PRs and full elsewhere; diff = force diff scan; full = force full-repo scan.'
+        description: 'Which files/commits to scan: auto = diff on PRs and full elsewhere; diff = changed files only; full = entire repo.'
         type: string
         default: 'auto'
       fail-on-severity:
@@ -33,8 +33,8 @@ on:
         description: 'Which tools with UNRATED findings fail the job: default | all | none | CSV (supports default,+tool,-tool).'
         type: string
         default: 'default'
-      fail-on-findings:
-        description: 'Legacy master switch. false disables job failure (report-only). Prefer fail-on-severity: none.'
+      pr-comment:
+        description: 'Post/update a PR comment when blocking findings occur (requires caller pull-requests: write). No-op on non-PR events.'
         type: boolean
         default: true
       trivy-severity:
@@ -46,10 +46,11 @@ on:
         type: boolean
         default: true
 
-permissions:
-  contents: read
-
 jobs:
+  # No top-level permissions: block so this reusable workflow inherits the
+  # caller job's permission ceiling (PR callers can grant pull-requests: write
+  # without breaking contents: read-only push/schedule/fork callers).
+  # zizmor: ignore[excessive-permissions]
   scan:
     runs-on: ${{ inputs.runs-on }}
     steps:
@@ -148,7 +149,16 @@ jobs:
 
           unrated_norm = parse_unrated(os.environ.get("INPUT_FAIL_ON_UNRATED", "default"))
 
-          profile = (os.environ.get("INPUT_PROFILE") or "pr").strip().lower()
+          VALID_PROFILES = {"lite", "full"}
+          DEPRECATED_PROFILE_ALIASES = {"pr": "lite"}
+          raw_profile = (os.environ.get("INPUT_PROFILE") or "").strip().lower() or "lite"
+          if raw_profile in DEPRECATED_PROFILE_ALIASES:
+              profile = DEPRECATED_PROFILE_ALIASES[raw_profile]
+              warn(f"profile '{raw_profile}' is deprecated; normalized to '{profile}'. Update caller workflow to 'profile: {profile}'.")
+          elif raw_profile in VALID_PROFILES:
+              profile = raw_profile
+          else:
+              die(f"Invalid profile '{raw_profile}'. Must be one of: {', '.join(sorted(VALID_PROFILES))}.")
           event = (os.environ.get("EVENT_NAME") or "").strip()
           pr_base = (os.environ.get("PR_BASE_SHA") or "").strip()
           pr_head = (os.environ.get("PR_HEAD_SHA") or "").strip()
@@ -298,6 +308,7 @@ jobs:
               "requested": requested,
               "event": event,
               "profile": profile,
+              "profile_raw": raw_profile,
               "fallback_reason": fallback_reason,
               "diff_base": diff_base,
               "diff_head": diff_head,
@@ -312,7 +323,7 @@ jobs:
           gh_out = os.environ.get("GITHUB_OUTPUT")
           if gh_out:
               with open(gh_out, "a", encoding="utf-8") as f:
-                  for k in ("mode", "file_mode", "requested", "fallback_reason", "diff_base", "diff_head", "gitleaks_range", "link_sha"):
+                  for k in ("mode", "file_mode", "requested", "fallback_reason", "diff_base", "diff_head", "gitleaks_range", "link_sha", "profile"):
                       val = str(scope_info[k]).replace("\n", " ")
                       f.write(f"{k}={val}\n")
                   f.write(f"changed_count={len(changed_files)}\n")
@@ -466,7 +477,7 @@ jobs:
       - name: Dependencies, IaC & secrets (trivy)
         id: trivy
         env:
-          PROFILE: ${{ inputs.profile }}
+          PROFILE: ${{ steps.scope.outputs.profile }}
           FILE_MODE: ${{ steps.scope.outputs.file_mode }}
           TRIVY_SEVERITY: ${{ inputs.trivy-severity }}
           OFFLINE_DB: ${{ inputs.offline-db }}
@@ -544,7 +555,7 @@ jobs:
       - name: Dependency CVEs (osv-scanner)
         id: osv
         env:
-          PROFILE: ${{ inputs.profile }}
+          PROFILE: ${{ steps.scope.outputs.profile }}
           FILE_MODE: ${{ steps.scope.outputs.file_mode }}
         run: |
           mkdir -p reports
@@ -593,7 +604,7 @@ jobs:
       - name: Language-specific checks (python/go/rust/node, auto-detected)
         id: lang
         env:
-          PROFILE: ${{ inputs.profile }}
+          PROFILE: ${{ steps.scope.outputs.profile }}
           FILE_MODE: ${{ steps.scope.outputs.file_mode }}
         run: |
           set -u
@@ -904,7 +915,7 @@ jobs:
       - name: Malware tripwire (clamscan)
         id: clamav
         env:
-          PROFILE: ${{ inputs.profile }}
+          PROFILE: ${{ steps.scope.outputs.profile }}
           FILE_MODE: ${{ steps.scope.outputs.file_mode }}
         run: |
           mkdir -p reports
@@ -938,10 +949,9 @@ jobs:
       - name: Summary & gate
         if: always()
         env:
-          FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
           FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}
           FAIL_ON_UNRATED: ${{ inputs.fail-on-unrated }}
-          SUMMARY_PROFILE: ${{ inputs.profile }}
+          SUMMARY_PROFILE: ${{ steps.scope.outputs.profile || inputs.profile }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
           HEAD_SHA: ${{ steps.scope.outputs.link_sha }}
           DB_UPDATED_AT_PATH: /opt/security-dbs/UPDATED_AT
@@ -954,7 +964,6 @@ jobs:
           PROFILE = os.environ.get("SUMMARY_PROFILE", "").strip()
           REPO_URL = os.environ.get("REPO_URL", "").rstrip("/")
           HEAD_SHA = os.environ.get("HEAD_SHA", "").strip()
-          FAIL_ON_FINDINGS = os.environ.get("FAIL_ON_FINDINGS", "true").strip().lower() != "false"
           FAIL_ON_SEVERITY = (os.environ.get("FAIL_ON_SEVERITY", "high") or "high").strip().lower()
           FAIL_ON_UNRATED = (os.environ.get("FAIL_ON_UNRATED", "default") or "default").strip().lower()
           DB_UPDATED_AT_PATH = os.environ.get("DB_UPDATED_AT_PATH", "/opt/security-dbs/UPDATED_AT")
@@ -999,7 +1008,7 @@ jobs:
               return result
 
           UNRATED_SET = resolve_unrated_set(FAIL_ON_UNRATED, FAIL_ON_SEVERITY)
-          GATING_ENABLED = FAIL_ON_FINDINGS
+          ADVISORY_MODE = (FAIL_ON_SEVERITY == "none" and not UNRATED_SET)
 
           # ---- Pure stdlib CVSS calculators (FIRST.org v3.1/v3.0 & v2.0) ----
           def roundup_cvss3(val):
@@ -1114,21 +1123,26 @@ jobs:
 
           def load_jsonl(path):
               p = R / path if not isinstance(path, pathlib.Path) else path
-              items = []
               try:
-                  for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                      ln = ln.strip()
-                      if not ln:
-                          continue
-                      try:
-                          obj = json.loads(ln)
-                          if isinstance(obj, dict):
-                              items.append(obj)
-                      except Exception:
-                          return None
-                  return items
+                  text = p.read_text(encoding="utf-8", errors="replace")
               except Exception:
                   return None
+              dec = json.JSONDecoder()
+              items = []
+              idx, n = 0, len(text)
+              while idx < n:
+                  while idx < n and text[idx].isspace():
+                      idx += 1
+                  if idx >= n:
+                      break
+                  try:
+                      obj, end = dec.raw_decode(text, idx)
+                  except Exception:
+                      return None
+                  if isinstance(obj, dict):
+                      items.append(obj)
+                  idx = end
+              return items
 
           def indexed_files(prefix, suffix):
               found = []
@@ -1177,13 +1191,11 @@ jobs:
               return f"`{loc}`"
 
           def is_gated(tool, sev):
-              if not GATING_ENABLED:
-                  return False
               if sev != "UNRATED":
                   return RANK.get(sev, 0) >= THRESHOLD_RANK
               return tool in UNRATED_SET
 
-          def mk(tool, rid, sev, loc, msg, score=None, source=""):
+          def mk(tool, rid, sev, loc, msg, score=None, source="", pkg="", fix="", url="", kind=""):
               sev = sev if sev in RANK else "UNRATED"
               return {
                   "tool": tool,
@@ -1194,6 +1206,10 @@ jobs:
                   "loc": loc or "",
                   "msg": msg or "",
                   "gated": is_gated(tool, sev),
+                  "pkg": str(pkg or ""),
+                  "fix": str(fix or ""),
+                  "url": str(url or ""),
+                  "kind": str(kind or ""),
               }
 
           # ---- OSV waterfall: CVSS_V3 -> group.max_severity -> CVSS_V2 -> database_specific.severity ----
@@ -1287,7 +1303,7 @@ jobs:
               st = outcomes.get(tool)
               return st is not None and st.isdigit() and st != "0"
 
-          # 1. gitleaks (NEVER emit Secret or Match!)
+          # 1. gitleaks (NEVER read Secret, Match, or Fingerprint!)
           d = load_json("gitleaks.json")
           if isinstance(d, list):
               for x in d:
@@ -1295,7 +1311,7 @@ jobs:
                       continue
                   loc = f"{rel(x.get('File', '?'))}:{x.get('StartLine', '?')}"
                   desc = x.get("Description") or x.get("RuleID") or ""
-                  findings_by_tool["gitleaks"].append(mk("gitleaks", x.get("RuleID", "?"), "UNRATED", loc, desc))
+                  findings_by_tool["gitleaks"].append(mk("gitleaks", x.get("RuleID", "?"), "UNRATED", loc, desc, kind="secret"))
           elif check_numeric_nonzero("gitleaks"):
               error_tools.add("gitleaks")
 
@@ -1318,11 +1334,13 @@ jobs:
                   except Exception:
                       pass
                   sev = norm_label((x.get("determinations") or {}).get("severity"))
-                  findings_by_tool["zizmor"].append(mk("zizmor", x.get("ident", "?"), sev, loc, x.get("desc", "")))
+                  ident = x.get("ident", "?")
+                  zurl = x.get("url") or (f"https://docs.zizmor.sh/audits/#{ident}" if ident and ident != "?" else "")
+                  findings_by_tool["zizmor"].append(mk("zizmor", ident, sev, loc, x.get("desc", ""), url=zurl))
           elif check_numeric_nonzero("zizmor"):
               error_tools.add("zizmor")
 
-          # 3. opengrep
+          # 3. opengrep (NEVER read extra.lines, extra.fix, or extra.metavars!)
           d = load_json("opengrep.json")
           if isinstance(d, dict) and isinstance(d.get("results"), list):
               for x in d["results"]:
@@ -1331,11 +1349,14 @@ jobs:
                   sev = norm_label(extra.get("severity"))
                   line = (x.get("start") or {}).get("line", "")
                   loc = f"{rel(x.get('path', '?'))}:{line}" if line != "" else rel(x.get("path", "?"))
-                  findings_by_tool["opengrep"].append(mk("opengrep", short, sev, loc, extra.get("message", "")))
+                  meta = extra.get("metadata") if isinstance(extra.get("metadata"), dict) else {}
+                  refs = meta.get("references") if isinstance(meta.get("references"), list) else []
+                  ref_url = refs[0] if refs and isinstance(refs[0], str) else ""
+                  findings_by_tool["opengrep"].append(mk("opengrep", short, sev, loc, extra.get("message", ""), url=ref_url))
           elif check_numeric_nonzero("opengrep"):
               error_tools.add("opengrep")
 
-          # 4. trivy (Vulnerabilities + Misconfigurations + Secrets; NEVER emit Match or Code!)
+          # 4. trivy (Vulnerabilities + Misconfigurations + Secrets; NEVER read Match or Code!)
           d = load_json("trivy.json")
           if isinstance(d, dict) and ("Results" in d or "SchemaVersion" in d):
               for res in d.get("Results") or []:
@@ -1344,21 +1365,63 @@ jobs:
                   target = res.get("Target", "")
                   for v in res.get("Vulnerabilities") or []:
                       sev = norm_label(v.get("Severity"))
-                      msg = f"{v.get('PkgName', '?')} {v.get('InstalledVersion', '?')} — {v.get('Title', '')}"
-                      findings_by_tool["trivy"].append(mk("trivy", v.get("VulnerabilityID", "?"), sev, target, msg))
+                      pkg_name = v.get("PkgName") or ""
+                      msg = f"{pkg_name or '?'} {v.get('InstalledVersion', '?')} — {v.get('Title', '')}"
+                      findings_by_tool["trivy"].append(
+                          mk(
+                              "trivy",
+                              v.get("VulnerabilityID", "?"),
+                              sev,
+                              target,
+                              msg,
+                              pkg=pkg_name,
+                              fix=v.get("FixedVersion") or "",
+                              url=v.get("PrimaryURL") or "",
+                              kind="vuln",
+                          )
+                      )
                   for m in res.get("Misconfigurations") or []:
                       sev = norm_label(m.get("Severity"))
-                      findings_by_tool["trivy"].append(mk("trivy", m.get("ID", "?"), sev, target, m.get("Title", "")))
+                      findings_by_tool["trivy"].append(
+                          mk(
+                              "trivy",
+                              m.get("ID", "?"),
+                              sev,
+                              target,
+                              m.get("Title", ""),
+                              fix=m.get("Resolution") or "",
+                              url=m.get("PrimaryURL") or "",
+                              kind="misconfig",
+                          )
+                      )
                   for s in res.get("Secrets") or []:
                       sev = norm_label(s.get("Severity"))
                       line = s.get("StartLine", "")
                       loc = f"{target}:{line}" if line != "" else target
                       msg = f"Secret detected: {s.get('Title') or s.get('Category') or s.get('RuleID', 'secret')}"
-                      findings_by_tool["trivy"].append(mk("trivy", s.get("RuleID", "secret"), sev, loc, msg))
+                      findings_by_tool["trivy"].append(mk("trivy", s.get("RuleID", "secret"), sev, loc, msg, kind="secret"))
           elif check_numeric_nonzero("trivy"):
               error_tools.add("trivy")
 
           # 5. osv-scanner (deduped alias groups + 4-tier severity waterfall)
+          def osv_fixed_versions(vulns, pkg_name):
+              fixed = set()
+              for v in vulns:
+                  for aff in (v.get("affected") or []):
+                      if not isinstance(aff, dict):
+                          continue
+                      apkg = aff.get("package") or {}
+                      apkg_name = apkg.get("name") if isinstance(apkg, dict) else ""
+                      if apkg_name and pkg_name and apkg_name != pkg_name:
+                          continue
+                      for rng in (aff.get("ranges") or []):
+                          if not isinstance(rng, dict):
+                              continue
+                          for ev in (rng.get("events") or []):
+                              if isinstance(ev, dict) and ev.get("fixed"):
+                                  fixed.add(str(ev["fixed"]))
+              return ", ".join(sorted(fixed))
+
           d = load_json("osv.json")
           if isinstance(d, dict) and "results" in d:
               for res in d.get("results") or []:
@@ -1385,7 +1448,11 @@ jobs:
                               msg = primary.get("summary") or primary.get("details") or ""
                               if src == "cvss4_unscored":
                                   msg = (msg + " [CVSS_V4 vector only]").strip()
-                              findings_by_tool["osv"].append(mk("osv", gid, sev, loc, msg, score=score, source=src))
+                              osv_fix = osv_fixed_versions(gvulns, name)
+                              osv_url = f"https://osv.dev/vulnerability/{gid}" if gid and gid != "?" else ""
+                              findings_by_tool["osv"].append(
+                                  mk("osv", gid, sev, loc, msg, score=score, source=src, pkg=name, fix=osv_fix, url=osv_url)
+                              )
                       else:
                           for v in pkg.get("vulnerabilities") or []:
                               if not isinstance(v, dict):
@@ -1394,7 +1461,12 @@ jobs:
                               msg = v.get("summary") or v.get("details") or ""
                               if src == "cvss4_unscored":
                                   msg = (msg + " [CVSS_V4 vector only]").strip()
-                              findings_by_tool["osv"].append(mk("osv", v.get("id", "?"), sev, loc, msg, score=score, source=src))
+                              vid = v.get("id", "?")
+                              osv_fix = osv_fixed_versions([v], name)
+                              osv_url = f"https://osv.dev/vulnerability/{vid}" if vid and vid != "?" else ""
+                              findings_by_tool["osv"].append(
+                                  mk("osv", vid, sev, loc, msg, score=score, source=src, pkg=name, fix=osv_fix, url=osv_url)
+                              )
           elif check_numeric_nonzero("osv"):
               error_tools.add("osv")
 
@@ -1405,7 +1477,7 @@ jobs:
                   rid = x.get("test_id") or x.get("test_name") or x.get("issue_name", "?")
                   sev = norm_label(x.get("issue_severity"))
                   loc = f"{rel(x.get('filename', '?'))}:{x.get('line_number', '?')}"
-                  findings_by_tool["bandit"].append(mk("bandit", rid, sev, loc, x.get("issue_text", "")))
+                  findings_by_tool["bandit"].append(mk("bandit", rid, sev, loc, x.get("issue_text", ""), url=x.get("more_info") or ""))
           elif check_numeric_nonzero("bandit"):
               error_tools.add("bandit")
 
@@ -1434,7 +1506,9 @@ jobs:
                       sev = norm_label(x.get("severity"))
                       frel = join_mod(mod_dir, x.get("file", "?"))
                       loc = f"{frel}:{x.get('line', '?')}"
-                      findings_by_tool["gosec"].append(mk("gosec", x.get("rule_id", "?"), sev, loc, x.get("details", "")))
+                      cwe = x.get("cwe") if isinstance(x.get("cwe"), dict) else {}
+                      gurl = cwe.get("url") or ""
+                      findings_by_tool["gosec"].append(mk("gosec", x.get("rule_id", "?"), sev, loc, x.get("details", ""), url=gurl))
           if not gosec_ok and check_numeric_nonzero("gosec"):
               error_tools.add("gosec")
 
@@ -1466,7 +1540,11 @@ jobs:
                   fn = fr0.get("function") or ""
                   loc = f"{mod} ({fn})" if mod and fn else (mod or fn)
                   msg = osv_obj.get("summary") or osv_obj.get("details") or f"Reachable vulnerability {oid}"
-                  findings_by_tool["govulncheck"].append(mk("govulncheck", oid, sev, loc, msg, score=score, source=src))
+                  gfix = fnd.get("fixed_version") or ""
+                  gurl = f"https://pkg.go.dev/vuln/{oid}" if oid and oid != "?" else ""
+                  findings_by_tool["govulncheck"].append(
+                      mk("govulncheck", oid, sev, loc, msg, score=score, source=src, pkg=mod, fix=gfix, url=gurl)
+                  )
           if not govuln_ok and check_numeric_nonzero("govulncheck"):
               error_tools.add("govulncheck")
 
@@ -1500,8 +1578,15 @@ jobs:
                               sev, score, src = cvss3_band(sc), sc, "cvss_score"
                           except Exception:
                               pass
-                      msg = f"{pkg.get('name', '?')} {pkg.get('version', '?')} — {adv.get('title', '')}"
-                      findings_by_tool["cargo-audit"].append(mk("cargo-audit", adv.get("id", "?"), sev, lock_path, msg, score=score, source=src))
+                      aid = adv.get("id", "?")
+                      pname = pkg.get("name") or ""
+                      patched = (x.get("versions") or {}).get("patched") or []
+                      cfix = ", ".join(str(p) for p in patched if p) if isinstance(patched, list) else ""
+                      curl = adv.get("url") or (f"https://rustsec.org/advisories/{aid}" if aid and aid != "?" else "")
+                      msg = f"{pname or '?'} {pkg.get('version', '?')} — {adv.get('title', '')}"
+                      findings_by_tool["cargo-audit"].append(
+                          mk("cargo-audit", aid, sev, lock_path, msg, score=score, source=src, pkg=pname, fix=cfix, url=curl)
+                      )
           if not ca_ok and check_numeric_nonzero("cargo-audit"):
               error_tools.add("cargo-audit")
 
@@ -1560,12 +1645,26 @@ jobs:
                           continue
                       sev = norm_label(v.get("severity"))
                       title = ""
+                      nurl = ""
                       for entry in v.get("via") or []:
-                          if isinstance(entry, dict) and entry.get("title"):
-                              title = entry["title"]
-                              break
+                          if isinstance(entry, dict):
+                              if not title and entry.get("title"):
+                                  title = entry["title"]
+                              if not nurl and entry.get("url"):
+                                  nurl = entry["url"]
+                      fa = v.get("fixAvailable")
+                      if isinstance(fa, dict):
+                          fa_name = fa.get("name") or ""
+                          fa_ver = fa.get("version") or ""
+                          nfix = f"{fa_name}@{fa_ver}" if fa_name and fa_ver else ""
+                          if fa.get("isSemVerMajor") and nfix:
+                              nfix += " (breaking major)"
+                      elif fa is True:
+                          nfix = "npm-audit-fix"
+                      else:
+                          nfix = ""
                       msg = f"range {v.get('range', '?')} — {title}" if title else f"range {v.get('range', '?')}"
-                      findings_by_tool["npm-audit"].append(mk("npm-audit", name, sev, loc, msg))
+                      findings_by_tool["npm-audit"].append(mk("npm-audit", name, sev, loc, msg, pkg=name, fix=nfix, url=nurl))
           if not npm_ok and check_numeric_nonzero("npm-audit"):
               error_tools.add("npm-audit")
 
@@ -1608,7 +1707,7 @@ jobs:
               if raw_st == "skipped:no-targets":
                   return "⏭️ skipped (no changes)" if scope_mode == "diff" else "⏭️ skipped (none)"
               if raw_st == "skipped:profile":
-                  return "⏭️ skipped (pr profile)"
+                  return "⏭️ skipped (lite profile)"
               if raw_st == "skipped:no-binary":
                   return "⏭️ skipped (not installed)"
               return "⏭️ skipped"
@@ -1650,7 +1749,8 @@ jobs:
               if tool in error_tools:
                   st_cell = "💥 error"
                   f_cell = counts_cell(items) if n else "error"
-                  b_cell = "**error**" if (GATING_ENABLED and FAIL_ON_SEVERITY != "none") else "0 (error)"
+                  tool_err_blocks = (not ADVISORY_MODE) and (FAIL_ON_SEVERITY != "none" or tool in UNRATED_SET)
+                  b_cell = "**error**" if tool_err_blocks else "0 (error)"
                   ran_count += 1
               elif n > 0 and g > 0:
                   st_cell = "❌ fail"
@@ -1681,7 +1781,14 @@ jobs:
 
               table_rows.append(f"| {label} | {st_cell} | {f_cell} | {b_cell} |")
 
-          error_blocking = bool(error_tools) and GATING_ENABLED and FAIL_ON_SEVERITY != "none"
+          if ADVISORY_MODE:
+              error_blocking = False
+          elif FAIL_ON_SEVERITY != "none":
+              error_blocking = bool(error_tools)
+          else:
+              # Partial unrated-only gating (e.g. fail-on-severity: none + fail-on-unrated: gitleaks):
+              # fail closed if an explicitly gated tool crashed; keep non-gated tool crashes warn-only.
+              error_blocking = bool(error_tools & UNRATED_SET)
           should_fail = (gated_count > 0) or error_blocking
 
           summary_parts = []
@@ -1692,12 +1799,51 @@ jobs:
               summary_parts.append(f"scanner errors: {', '.join(sorted(error_tools))}")
           gate_summary = "; ".join(summary_parts) if summary_parts else "0 blocking findings"
 
+          tool_order = {tool: idx for idx, (_, tool) in enumerate(DISPLAY)}
+          blocking_findings = [
+              {
+                  "tool": x["tool"],
+                  "id": x["id"],
+                  "sev": x["sev"],
+                  "score": x["score"],
+                  "source": x["source"],
+                  "loc": x["loc"],
+                  "msg": x["msg"],
+                  "pkg": x["pkg"],
+                  "fix": x["fix"],
+                  "url": x["url"],
+                  "kind": x["kind"],
+              }
+              for _, tool in DISPLAY
+              for x in findings_by_tool[tool]
+              if x["gated"]
+          ]
+          blocking_findings.sort(
+              key=lambda f: (-RANK.get(f["sev"], 0), -(f["score"] if f["score"] is not None else -1), tool_order.get(f["tool"], 99))
+          )
+
           gate_result = {
               "should_fail": should_fail,
+              "advisory": ADVISORY_MODE,
+              "profile": PROFILE,
               "gated_count": gated_count,
               "total_count": total_count,
               "error_tools": sorted(error_tools),
               "summary": gate_summary,
+              "policy": {
+                  "fail_on_severity": FAIL_ON_SEVERITY,
+                  "fail_on_unrated": sorted(UNRATED_SET),
+              },
+              "scope": {
+                  "mode": scope_mode,
+                  "event": scope_info.get("event", ""),
+                  "diff_base": scope_info.get("diff_base", ""),
+                  "diff_head": scope_info.get("diff_head", ""),
+                  "changed_count": scope_info.get("changed_count", 0),
+                  "link_sha": HEAD_SHA,
+                  "fallback_reason": scope_info.get("fallback_reason", ""),
+              },
+              "blocking_findings": blocking_findings,
           }
           (R / "gate-result.json").write_text(json.dumps(gate_result, indent=2), encoding="utf-8")
 
@@ -1726,8 +1872,8 @@ jobs:
                   scope_line = "- **Scope:** `full`"
           header.append(scope_line)
 
-          if not GATING_ENABLED:
-              header.append("- **Gate policy:** disabled (`fail-on-findings: false` — consider migrating to `fail-on-severity: none`)")
+          if ADVISORY_MODE:
+              header.append("- **Gate policy:** advisory (report-only; `fail-on-severity: none`, unrated: `none`)")
           else:
               unr_desc = ", ".join(sorted(UNRATED_SET)) if UNRATED_SET else "none"
               sev_desc = "none" if FAIL_ON_SEVERITY == "none" else f"`>= {FAIL_ON_SEVERITY.upper()}`"
@@ -1819,18 +1965,524 @@ jobs:
               print(f"::error::Security scan failed: {res.get('summary', 'blocking findings')} (policy: fail-on-severity={sev}, fail-on-unrated={unr}).")
               sys.exit(1)
           PYEOF
-          elif [ "$FAIL_ON_FINDINGS" = "false" ]; then
-            echo "::warning::Summary generator produced no gate-result.json; advisory mode (fail-on-findings=false), not failing."
           else
-            echo "::error::Summary generator produced no gate-result.json; treating as failure (fail-closed)."
-            exit 1
+            sev_lc=$(printf '%s' "$FAIL_ON_SEVERITY" | tr '[:upper:]' '[:lower:]')
+            unr_lc=$(printf '%s' "$FAIL_ON_UNRATED" | tr '[:upper:]' '[:lower:]')
+            if [ "$sev_lc" = "none" ] && { [ -z "$unr_lc" ] || [ "$unr_lc" = "default" ] || [ "$unr_lc" = "none" ]; }; then
+              echo "::warning::Summary generator produced no gate-result.json; advisory mode (fail-on-severity=none), not failing."
+            else
+              echo "::error::Summary generator produced no gate-result.json; treating as failure (fail-closed)."
+              exit 1
+            fi
           fi
 
       - name: Upload reports
+        id: upload
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: security-reports-${{ inputs.profile }}
+          name: security-reports-${{ steps.scope.outputs.profile || inputs.profile }}
           path: reports/
           retention-days: 14
           if-no-files-found: ignore
+
+      - name: Comment on PR
+        id: pr_comment
+        if: >-
+          always()
+          && inputs.pr-comment
+          && steps.scope.outcome == 'success'
+          && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ steps.scope.outputs.link_sha }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          mkdir -p reports
+          python3 - reports <<'PYEOF'
+          import json, os, pathlib, re, shutil, subprocess, sys, time, urllib.parse
+
+          R = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "reports")
+
+          MAX_PER_TOOL = 25
+          MAX_TOTAL_FINDINGS = 75
+          MAX_MSG_CHARS = 140
+          MAX_FIX_CHARS = 180
+          MAX_COMMENT_CHARS = 60_000
+          HARD_CHAR_LIMIT = 65_536
+
+          RANK = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1, "UNRATED": 0}
+          EMOJI = {"CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡", "LOW": "🔵", "INFO": "⚪", "UNRATED": "⬜"}
+          TOOL_ORDER = {
+              t: i for i, t in enumerate([
+                  "gitleaks", "zizmor", "opengrep", "trivy", "osv", "bandit", "ruff",
+                  "gosec", "govulncheck", "cargo-audit", "cargo-deny", "lockfile-lint",
+                  "npm-audit", "clamav",
+              ])
+          }
+
+          BANDIT_REMEDIATION = {
+              "B602": "Command injection risk via shell invocation. Pass an argument list with `shell=False` and avoid interpolating untrusted input.",
+              "B603": "Subprocess execution risk. Validate/allowlist inputs, use absolute executable paths, and pass an explicit argument list without a shell.",
+              "B604": "Subprocess execution risk. Validate/allowlist inputs, use absolute executable paths, and pass an explicit argument list without a shell.",
+              "B605": "Subprocess execution risk. Validate/allowlist inputs, use absolute executable paths, and pass an explicit argument list without a shell.",
+              "B606": "Subprocess execution risk. Validate/allowlist inputs, use absolute executable paths, and pass an explicit argument list without a shell.",
+              "B607": "Subprocess execution risk. Validate/allowlist inputs, use absolute executable paths, and pass an explicit argument list without a shell.",
+              "B307": "Arbitrary code execution via `eval()`. Replace with `ast.literal_eval()`, `json.loads()`, or explicit parsing logic.",
+              "B102": "Arbitrary code execution via `exec()`. Remove dynamic execution and use structured dispatch or data-driven logic.",
+              "B301": "Insecure deserialization via `pickle` can execute arbitrary code on untrusted input. Replace with `json` or another safe format.",
+              "B403": "Insecure deserialization via `pickle` can execute arbitrary code on untrusted input. Replace with `json` or another safe format.",
+              "B303": "Weak cryptographic hash (collision-prone). Use `hashlib.sha256()` (or pass `usedforsecurity=False` if strictly a non-security checksum).",
+              "B324": "Weak cryptographic hash (collision-prone). Use `hashlib.sha256()` (or pass `usedforsecurity=False` if strictly a non-security checksum).",
+              "B501": "Disabled TLS certificate verification (`verify=False`). Enable verification and configure a trusted CA bundle.",
+              "B506": "Unsafe `yaml.load()`. Replace with `yaml.safe_load()`.",
+              "B105": "Hardcoded credential detected. Remove from source, rotate if real, and load from environment variables or a secret manager.",
+              "B106": "Hardcoded credential detected. Remove from source, rotate if real, and load from environment variables or a secret manager.",
+              "B107": "Hardcoded credential detected. Remove from source, rotate if real, and load from environment variables or a secret manager.",
+              "B608": "SQL injection risk from string-formatted SQL. Use parameterized queries (`cursor.execute(\"... WHERE id = %s\", (val,))`).",
+          }
+
+          ZIZMOR_REMEDIATION = {
+              "unpinned-uses": "Action referenced by mutable tag/branch. Pin to a full 40-char commit SHA with a version comment (e.g. `uses: org/action@<sha> # v4`).",
+              "excessive-permissions": "Overly broad `GITHUB_TOKEN` permissions. Declare explicit minimal `permissions:` (e.g. `contents: read`; add `pull-requests: write` only on jobs that need it).",
+              "template-injection": "Untrusted `${{ github.event.* }}` expression interpolated directly into `run:` shell code. Pass via an intermediate `env:` variable and double-quote `\"$VAR\"`.",
+              "dangerous-triggers": "Privileged trigger (`pull_request_target` / `workflow_run`) exposes secrets/write tokens. Switch to `pull_request` or ensure untrusted PR head code is never checked out or executed.",
+              "artipacked": "Persisted git credentials in `.git/config` can leak into artifacts. Set `persist-credentials: false` on `actions/checkout`.",
+              "impostor-commit": "Action SHA does not belong to the referenced repo's tags/branches. Re-pin to a verified release commit SHA from upstream.",
+          }
+
+          GOSEC_REMEDIATION = {
+              "G101": "Potential hardcoded credential in Go source. Remove the literal secret and load from environment variables or a secret manager.",
+              "G201": "SQL query built via string formatting/concatenation (SQL injection). Use parameterized queries (`db.Query(\"... $1\", arg)`).",
+              "G202": "SQL query built via string formatting/concatenation (SQL injection). Use parameterized queries (`db.Query(\"... $1\", arg)`).",
+              "G204": "Subprocess executed with variable command/args. Validate/allowlist inputs and avoid passing untrusted input to a shell.",
+              "G304": "Tainted file path (path traversal risk). Clean with `filepath.Clean` and verify the resolved path stays inside the intended root directory.",
+              "G401": "Weak hash (`MD5`/`SHA1`). Replace with `crypto/sha256` or `crypto/sha512`.",
+              "G501": "Weak hash (`MD5`/`SHA1`). Replace with `crypto/sha256` or `crypto/sha512`.",
+              "G505": "Weak hash (`MD5`/`SHA1`). Replace with `crypto/sha256` or `crypto/sha512`.",
+              "G402": "Insecure TLS config (`InsecureSkipVerify: true` or outdated TLS). Enable cert verification and require `MinVersion: tls.VersionTLS12`+.",
+              "G404": "Weak PRNG (`math/rand`) in a security context. Switch to `crypto/rand`.",
+          }
+
+          def warn(msg):
+              print(f"::warning::{msg}", file=sys.stderr)
+
+          def clean(s, n=160):
+              s = re.sub(r"\s+", " ", str(s or "")).replace("|", "\\|")
+              if len(s) > n:
+                  cut = s[:n]
+                  if " " in cut:
+                      cut = cut.rsplit(" ", 1)[0]
+                  s = cut
+              return s
+
+          def remediation_for(f):
+              tool = f.get("tool", "")
+              rid = str(f.get("id", ""))
+              pkg = f.get("pkg", "") or "the package"
+              fix = f.get("fix", "")
+              kind = f.get("kind", "")
+
+              if tool == "bandit":
+                  return BANDIT_REMEDIATION.get(
+                      rid,
+                      "Review the flagged Python security anti-pattern and refactor to a safe alternative (see linked Bandit docs). Suppress verified false positives only with `# nosec " + rid + "` and justification.",
+                  )
+              if tool == "ruff":
+                  m = re.match(r"^S(\d+)$", rid)
+                  if m and f"B{m.group(1)}" in BANDIT_REMEDIATION:
+                      return BANDIT_REMEDIATION[f"B{m.group(1)}"]
+                  return f"Refactor the flagged Python security pattern (see Ruff rule `{rid}` docs). Suppress verified false positives only with `# noqa: {rid}` and justification."
+              if tool == "gitleaks":
+                  return "Hardcoded secret detected in diff/commit history. Revoke and rotate the credential immediately, remove it from PR commits (amend/rebase + force-push), and inject via GitHub Secrets or a secret manager. *(Secret value redacted.)*"
+              if tool == "trivy":
+                  if kind == "secret":
+                      return "Hardcoded secret detected in tracked file. Revoke and rotate immediately, purge from git history, and load from a secret store at runtime. *(Secret value redacted.)*"
+                  if kind == "misconfig" and fix:
+                      return f"Misconfiguration: {fix} (see linked AVD advisory)."
+                  if kind == "vuln" and fix:
+                      return f"Upgrade `{pkg}` to `{fix}` (or newer) and regenerate the lockfile."
+                  if kind == "vuln":
+                      return f"No upstream fix version available yet for `{pkg}`. Assess reachability, apply vendor mitigations or switch packages, or add a time-bound `.trivyignore` entry with justification."
+                  return "Upgrade the vulnerable dependency or harden the configuration per the linked Aqua AVD advisory."
+              if tool == "osv":
+                  if fix:
+                      return f"Upgrade `{pkg}` to `{fix}` (or newer) and update the lockfile."
+                  return f"No fixed version listed in OSV for `{pkg}`. Check the linked advisory for workarounds, replace the dependency, or add a reviewed expiry entry to `osv-scanner.toml`."
+              if tool == "cargo-audit":
+                  if fix:
+                      return f"Update crate `{pkg}` (`cargo update -p {pkg}` or bump `Cargo.toml`) to a patched release (`{fix}`)."
+                  return f"No patched release listed for `{pkg}`. Review the linked RustSec advisory for mitigations or alternative crates."
+              if tool == "cargo-deny":
+                  return "Rust dependency policy violation (advisory, banned crate, disallowed license, or untrusted source). Update/replace the crate in `Cargo.toml` / `Cargo.lock` or adjust `deny.toml` after review."
+              if tool == "npm-audit":
+                  if fix == "npm-audit-fix":
+                      return "Run `npm audit fix` and commit the updated `package-lock.json`."
+                  if fix:
+                      return f"Upgrade to `{fix}` via `npm audit fix` (or `npm install` / `overrides` if transitive; review changelog if breaking major) and commit `package-lock.json`."
+                  return f"No automatic fix for `{pkg}`. Inspect `npm ls {pkg}`, upgrade the parent package or add `overrides`, or replace the dependency."
+              if tool == "lockfile-lint":
+                  return "Lockfile integrity or registry-host violation (supply-chain tampering risk). Regenerate `package-lock.json` from the official HTTPS npm registry and verify integrity hashes."
+              if tool == "zizmor":
+                  return ZIZMOR_REMEDIATION.get(rid, "Harden the workflow YAML per the linked Zizmor audit documentation.")
+              if tool == "gosec":
+                  return GOSEC_REMEDIATION.get(rid, "Remediate the flagged Go security issue per the linked CWE guidance (use `#nosec` only with reviewed justification).")
+              if tool == "govulncheck":
+                  if fix:
+                      return f"Reachable Go vulnerability in `{pkg}`. Upgrade to `{fix}` (`go get {pkg}@{fix} && go mod tidy`, or upgrade Go toolchain for `stdlib`)."
+                  return f"Reachable Go vulnerability in `{pkg}` with no fixed version listed. Review the linked Go advisory and avoid or replace the vulnerable symbol call."
+              if tool == "clamav":
+                  return "Malware or suspicious signature matched. **Do not merge.** Quarantine/remove the flagged file immediately, verify whether it is malicious or an intentional test artifact (e.g. EICAR), and audit commit provenance."
+              if tool == "opengrep":
+                  slug = rid.lower()
+                  if any(k in slug for k in ("md5", "sha1")):
+                      return "Weak cryptographic hash detected. Replace with SHA-256 or stronger."
+                  if any(k in slug for k in ("sqli", "sql")):
+                      return "Potential SQL injection. Use parameterized queries instead of string formatting."
+                  if any(k in slug for k in ("eval", "exec")):
+                      return "Dynamic code execution risk. Replace `eval`/`exec` with a safe parser or explicit dispatch."
+                  if any(k in slug for k in ("pickle", "yaml-load")):
+                      return "Unsafe deserialization detected. Replace with `json` or `yaml.safe_load`."
+                  if any(k in slug for k in ("shell-true", "command-injection")):
+                      return "Command injection risk. Pass an argument list with `shell=False` and avoid untrusted shell input."
+                  if any(k in slug for k in ("secret", "password", "token", "api-key")):
+                      return "Hardcoded secret pattern detected. Revoke/rotate if real and load from environment variables or a secret manager."
+                  if any(k in slug for k in ("xss", "innerhtml")):
+                      return "Potential XSS risk. Escape untrusted output or use safe DOM text APIs."
+                  if "path-traversal" in slug:
+                      return "Potential path traversal risk. Canonicalize paths and verify they stay within the intended root directory."
+                  return f"Review the SAST finding message and refactor the flagged code to eliminate the insecure pattern (suppress verified false positives only with `# nosemgrep: {rid}` + reason)."
+              return "Review the finding details in the workflow summary and artifact."
+
+          def loc_cell(loc, repo_url, head_sha):
+              loc = str(loc or "")
+              if not loc or loc.startswith("/") or loc.startswith("../"):
+                  return f"`{loc}`" if loc else "—"
+              m = re.match(r"^(.*):(\d+)$", loc)
+              if repo_url and head_sha:
+                  if m:
+                      path, line = m.group(1), m.group(2)
+                      url = f"{repo_url}/blob/{head_sha}/{urllib.parse.quote(path)}#L{line}"
+                      return f"[`{loc}`]({url})"
+                  return f"[`{loc}`]({repo_url}/blob/{head_sha}/{urllib.parse.quote(loc)})"
+              return f"`{loc}`"
+
+          def rule_cell(f):
+              rid = clean(f.get("id", "?"), 80)
+              url = str(f.get("url") or "").strip()
+              if url.startswith(("https://", "http://")):
+                  return f"[**{rid}**]({url})"
+              return f"**{rid}**"
+
+          def sev_cell(f):
+              sev = f.get("sev", "UNRATED")
+              if sev not in EMOJI:
+                  sev = "UNRATED"
+              score = f.get("score")
+              src = f.get("source", "")
+              if src == "policy":
+                  return f"{EMOJI[sev]} {sev} (policy)"
+              if score is not None:
+                  return f"{EMOJI[sev]} {sev} ({float(score):.1f})"
+              return f"{EMOJI[sev]} {sev}"
+
+          def render_comment(gate, repo_url, run_url, artifact_url, head_sha, event_name):
+              profile = (gate.get("profile") or "lite").strip().lower()
+              marker = f"<!-- security-scan:comment:v1:profile={profile} -->"
+              scope = gate.get("scope") or {}
+              scope_mode = scope.get("mode", "full")
+              scope_tag = "diff-scoped" if scope_mode == "diff" else "full"
+              ev = scope.get("event") or event_name or "pull_request"
+              eff_sha = head_sha or scope.get("link_sha") or ""
+              short_sha = eff_sha[:7] or "unknown"
+              bsha = (scope.get("diff_base") or "")[:7]
+              hsha = (scope.get("diff_head") or eff_sha)[:7]
+              ccnt = scope.get("changed_count", 0)
+              artifact_name = f"security-reports-{profile}"
+              dl_url = artifact_url or (f"{run_url}#artifacts" if run_url else "")
+
+              if scope_mode == "diff" and bsha and hsha:
+                  scope_line = f"- **Scope:** `diff` (`{ev}`: `{bsha}..{hsha}`, {ccnt} changed file{'s' if ccnt != 1 else ''})"
+              elif scope_mode == "diff":
+                  scope_line = f"- **Scope:** `diff` (`{ev}`, {ccnt} changed file{'s' if ccnt != 1 else ''})"
+              else:
+                  scope_line = "- **Scope:** `full`"
+
+              links = []
+              if run_url:
+                  links.append(f"[View workflow run]({run_url})")
+              if dl_url:
+                  links.append(f"[Download `{artifact_name}`]({dl_url})")
+              links_str = " · ".join(links)
+
+              if not gate.get("should_fail"):
+                  state_tag = f"<!-- security-scan:state=resolved:sha={eff_sha} -->"
+                  total = int(gate.get("total_count", 0) or 0)
+                  res_text = "0 blocking findings (clean)" if total == 0 else f"0 blocking findings ({total} below-threshold / warn-only)"
+                  lines = [
+                      marker,
+                      state_tag,
+                      f"## ✅ Security scan resolved (`{profile}` · {scope_tag})",
+                      "",
+                      f"All previously blocking security issues are resolved as of commit `{short_sha}`.",
+                      "",
+                      scope_line,
+                      f"- **Result:** {res_text}" + (f" — {links_str}" if links_str else ""),
+                  ]
+                  return "\n".join(lines), state_tag
+
+              state_tag = f"<!-- security-scan:state=blocking:sha={eff_sha} -->"
+              policy = gate.get("policy") or {}
+              sev_pol = str(policy.get("fail_on_severity") or "high").strip().lower()
+              unr_list = policy.get("fail_on_unrated") or []
+              sev_desc = "none" if sev_pol == "none" else f"`>= {sev_pol.upper()}`"
+              unr_desc = ", ".join(unr_list) if unr_list else "none"
+              gated_count = int(gate.get("gated_count", 0) or 0)
+              total_count = int(gate.get("total_count", 0) or 0)
+              error_tools = list(gate.get("error_tools") or [])
+
+              raw_findings = list(gate.get("blocking_findings") or [])
+              raw_findings.sort(
+                  key=lambda f: (
+                      -RANK.get(f.get("sev", "UNRATED"), 0),
+                      -(f["score"] if isinstance(f.get("score"), (int, float)) else -1),
+                      TOOL_ORDER.get(f.get("tool", ""), 99),
+                  )
+              )
+              total_blocking = max(gated_count, len(raw_findings))
+              affected = len({f.get("tool") for f in raw_findings if f.get("tool")})
+
+              summary_bits = []
+              if total_blocking > 0:
+                  s_lbl = f"{total_blocking} blocking finding{'s' if total_blocking != 1 else ''} ({total_count} total)"
+                  if affected:
+                      s_lbl += f" across {affected} scanner{'s' if affected != 1 else ''}"
+                  summary_bits.append(s_lbl)
+              else:
+                  summary_bits.append("0 blocking findings")
+              if error_tools:
+                  summary_bits.append(f"scanner errors: `{', '.join(sorted(error_tools))}`")
+
+              header = [
+                  marker,
+                  state_tag,
+                  f"## ❌ Security scan blocked this PR (`{profile}` · {scope_tag})",
+                  "",
+                  scope_line,
+                  f"- **Gate policy:** rated {sev_desc} · unrated: `{unr_desc}`",
+                  f"- **Blocking summary:** {' · '.join(summary_bits)}" + (f" — {links_str}" if links_str else ""),
+              ]
+
+              err_block = ""
+              if error_tools:
+                  err_lines = [
+                      "",
+                      "### Scanner execution errors",
+                      "",
+                      "The scan failed closed because one or more gated scanners errored without producing a valid report:",
+                      "",
+                  ]
+                  for et in sorted(error_tools):
+                      if et == "clamav":
+                          err_lines.append(
+                              f"- **`clamav`**: `clamscan` exited without completing (common cause: container OOM — `clamscan` requires ≥ 4 GB RAM). Inspect the step logs in the "
+                              + (f"[workflow run]({run_url})" if run_url else "workflow run")
+                              + " and re-run."
+                          )
+                      else:
+                          err_lines.append(
+                              f"- **`{et}`**: exited with an error without producing a valid report. Inspect the step logs in the "
+                              + (f"[workflow run]({run_url})" if run_url else "workflow run")
+                              + " and re-run."
+                          )
+                  err_block = "\n".join(err_lines)
+
+              if not raw_findings and error_tools:
+                  footer = "\n\n> _This comment updates automatically on each push._"
+                  body = "\n".join(header) + "\n" + err_block + footer
+                  return body[:HARD_CHAR_LIMIT], state_tag
+
+              table_header = "\n\n### Blocking findings\n\n| Tool | Rule / ID | Severity | Location | Finding & How to fix |\n|---|---|---|---|---|\n"
+              per_tool = {}
+              rows = []
+              prefix_len = len("\n".join(header)) + len(table_header)
+              suffix_reserve = len(err_block) + 450
+
+              for f in raw_findings:
+                  if len(rows) >= MAX_TOTAL_FINDINGS:
+                      break
+                  t = f.get("tool", "?")
+                  if per_tool.get(t, 0) >= MAX_PER_TOOL:
+                      continue
+                  msg = clean(f.get("msg", ""), MAX_MSG_CHARS)
+                  fix_txt = clean(remediation_for(f), MAX_FIX_CHARS)
+                  row = f"| `{t}` | {rule_cell(f)} | {sev_cell(f)} | {loc_cell(f.get('loc', ''), repo_url, eff_sha)} | {msg}<br>**Fix:** {fix_txt} |"
+                  cur_len = prefix_len + sum(len(r) + 1 for r in rows) + len(row) + suffix_reserve
+                  if cur_len > MAX_COMMENT_CHARS:
+                      break
+                  rows.append(row)
+                  per_tool[t] = per_tool.get(t, 0) + 1
+
+              shown = len(rows)
+              omitted = max(0, total_blocking - shown)
+              summary_link = f"[workflow summary]({run_url})" if run_url else "workflow summary"
+              art_link = f"[`{artifact_name}`]({dl_url})" if dl_url else f"`{artifact_name}`"
+              trunc_note = f" ({omitted} omitted due to comment size limit)" if omitted > 0 else ""
+              footer = (
+                  f"\n\n> _Showing {shown} of {total_blocking} blocking findings{trunc_note}. "
+                  f"Full report (including non-blocking warnings) is in the {summary_link} and {art_link} artifact. "
+                  f"This comment updates automatically on each push._"
+              )
+
+              body = "\n".join(header) + table_header + "\n".join(rows) + ("\n" + err_block if err_block else "") + footer
+              if len(body) > HARD_CHAR_LIMIT:
+                  body = body[:HARD_CHAR_LIMIT - 80] + "\n\n_(Truncated to fit GitHub's 65,536-character comment limit.)_"
+              return body, state_tag
+
+          def run_gh(args, env):
+              attempts = 2
+              last = None
+              for attempt in range(attempts):
+                  res = subprocess.run(["gh", *args], capture_output=True, text=True, env=env)
+                  if res.returncode == 0:
+                      return res
+                  last = res
+                  err = (res.stderr or "") + "\n" + (res.stdout or "")
+                  if attempt + 1 < attempts and re.search(r"HTTP\s+(?:429|5\d\d)\b", err):
+                      time.sleep(3)
+                      continue
+                  return res
+              return last
+
+          def handle_gh_error(action, res, is_fork):
+              err = re.sub(r"\s+", " ", (res.stderr or res.stdout or "").strip())[:300]
+              if re.search(r"HTTP\s+403\b", err) or "Resource not accessible by integration" in err:
+                  if is_fork:
+                      warn("Cannot post PR comment on fork PR (read-only GITHUB_TOKEN). Review blocking findings in the workflow summary and uploaded artifact.")
+                  else:
+                      warn("Cannot post/update PR comment (HTTP 403). Add 'permissions: { contents: read, pull-requests: write }' to the calling job, or set 'pr-comment: false'.")
+              else:
+                  m = re.search(r"HTTP\s+(\d{3})\b", err)
+                  code = m.group(1) if m else "error"
+                  warn(f"Failed to {action} PR comment (HTTP {code}): {err}")
+
+          def main():
+              gate_path = R / "gate-result.json"
+              if not gate_path.is_file():
+                  warn("reports/gate-result.json missing; skipping PR comment.")
+                  return
+              try:
+                  gate = json.loads(gate_path.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  warn(f"reports/gate-result.json unreadable ({exc}); skipping PR comment.")
+                  return
+
+              if shutil.which("gh") is None:
+                  warn("gh CLI not installed on runner; skipping PR comment.")
+                  return
+
+              server_url = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+              repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+              run_id = (os.environ.get("GITHUB_RUN_ID") or "").strip()
+              event_name = (os.environ.get("EVENT_NAME") or "pull_request").strip()
+              pr_number = (os.environ.get("PR_NUMBER") or "").strip()
+              pr_head_repo = (os.environ.get("PR_HEAD_REPO") or "").strip()
+              head_sha = (os.environ.get("HEAD_SHA") or "").strip()
+              artifact_url = (os.environ.get("ARTIFACT_URL") or "").strip()
+
+              is_fork_env = (os.environ.get("IS_FORK") or "").strip().lower()
+              if is_fork_env in ("true", "false"):
+                  is_fork = (is_fork_env == "true")
+              else:
+                  is_fork = bool(pr_head_repo and repo and pr_head_repo.lower() != repo.lower())
+
+              if not repo or not pr_number:
+                  warn("GITHUB_REPOSITORY or PR_NUMBER missing; skipping PR comment.")
+                  return
+
+              repo_url = f"{server_url}/{repo}"
+              run_url = f"{repo_url}/actions/runs/{run_id}" if run_id else ""
+
+              gh_env = os.environ.copy()
+              if server_url and server_url.lower() != "https://github.com":
+                  gh_host = re.sub(r"^https?://", "", server_url).split("/", 1)[0]
+                  if gh_host:
+                      gh_env["GH_HOST"] = gh_host
+
+              profile = (gate.get("profile") or "lite").strip().lower()
+              marker = f"<!-- security-scan:comment:v1:profile={profile} -->"
+
+              list_res = run_gh(
+                  ["api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_number}/comments?per_page=100"],
+                  gh_env,
+              )
+              if list_res.returncode != 0:
+                  handle_gh_error("list", list_res, is_fork)
+                  return
+
+              try:
+                  pages = json.loads(list_res.stdout or "[]")
+                  comments = []
+                  if isinstance(pages, list):
+                      for page in pages:
+                          if isinstance(page, list):
+                              comments.extend(c for c in page if isinstance(c, dict))
+                          elif isinstance(page, dict):
+                              comments.append(page)
+              except Exception as exc:
+                  warn(f"Failed to parse PR comments response ({exc}); skipping PR comment.")
+                  return
+
+              matches = [
+                  c for c in comments
+                  if marker in (c.get("body") or "")
+                  and ((c.get("user") or {}).get("login") == "github-actions[bot]")
+              ]
+              existing = None
+              if matches:
+                  matches.sort(key=lambda c: int(c.get("id") or 0))
+                  existing = matches[-1]
+                  if len(matches) > 1:
+                      warn(f"Found {len(matches)} managed security-scan comments for profile '{profile}'; updating most recent (id={existing.get('id')}).")
+
+              should_fail = bool(gate.get("should_fail"))
+              if not should_fail and existing is None:
+                  return
+
+              body, state_tag = render_comment(gate, repo_url, run_url, artifact_url, head_sha, event_name)
+
+              if not should_fail and existing is not None:
+                  if state_tag in (existing.get("body") or ""):
+                      return
+
+              payload_path = R / "pr-comment-payload.json"
+              payload_path.write_text(json.dumps({"body": body}), encoding="utf-8")
+
+              if existing is None:
+                  res = run_gh(
+                      ["api", "--method", "POST", f"repos/{repo}/issues/{pr_number}/comments", "--input", str(payload_path)],
+                      gh_env,
+                  )
+                  if res.returncode != 0:
+                      handle_gh_error("post", res, is_fork)
+              else:
+                  cid = existing.get("id")
+                  res = run_gh(
+                      ["api", "--method", "PATCH", f"repos/{repo}/issues/comments/{cid}", "--input", str(payload_path)],
+                      gh_env,
+                  )
+                  if res.returncode != 0:
+                      handle_gh_error("update", res, is_fork)
+
+          try:
+              main()
+          except Exception as exc:
+              warn(f"Unexpected error in PR comment step: {exc}")
+          sys.exit(0)
+          PYEOF

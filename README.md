@@ -100,20 +100,29 @@ name: Security (PR)
 on: [pull_request]
 jobs:
   scan:
+    permissions:
+      contents: read
+      pull-requests: write
     uses: NextGenContributions/self-hosted-runner-image/.github/workflows/security-scan.yml@v1
     with:
       runs-on: self-hosted
-      profile: pr
+      profile: lite
       # Defaults: scan-scope: auto (diff on PR), fail-on-severity: high,
-      #           fail-on-unrated: default (gitleaks, govulncheck, lockfile-lint, cargo-deny)
+      #           fail-on-unrated: default (gitleaks, govulncheck, lockfile-lint, cargo-deny),
+      #           pr-comment: true
 ```
 
 PR with explicit full-repo scan opt-in:
 
 ```yaml
+  scan:
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: NextGenContributions/self-hosted-runner-image/.github/workflows/security-scan.yml@v1
     with:
       runs-on: self-hosted
-      profile: pr
+      profile: lite
       scan-scope: full
 ```
 
@@ -129,6 +138,8 @@ on:
   workflow_dispatch: {}
 jobs:
   scan:
+    permissions:
+      contents: read
     uses: NextGenContributions/self-hosted-runner-image/.github/workflows/security-scan.yml@v1
     with:
       runs-on: self-hosted
@@ -139,9 +150,13 @@ jobs:
 Push with diff-scoped opt-out + custom unrated toggles:
 
 ```yaml
+  scan:
+    permissions:
+      contents: read
+    uses: NextGenContributions/self-hosted-runner-image/.github/workflows/security-scan.yml@v1
     with:
       runs-on: self-hosted
-      profile: pr
+      profile: lite
       scan-scope: diff
       fail-on-severity: medium
       fail-on-unrated: 'default,+ruff,-govulncheck'
@@ -153,27 +168,44 @@ Report-only / onboarding mode:
     with:
       runs-on: self-hosted
       profile: full
-      fail-on-severity: none   # replaces legacy fail-on-findings: false (still supported)
+      fail-on-severity: none
+      fail-on-unrated: none
 ```
+
+#### `profile` × `scan-scope`
+
+`profile` selects **which scanners run**; `scan-scope` selects **which files/commits are scanned**:
+
+| | `scan-scope: diff` *(PR default via `auto`)* | `scan-scope: full` *(non-PR default via `auto`)* |
+|---|---|---|
+| **`profile: lite`** *(default)* | Fast scanners on changed files/commits only | Fast scanners across entire repo |
+| **`profile: full`** | Full scanner suite (+ Trivy/OSV/npm-audit/ClamAV) on changed files/commits only | Full scanner suite across entire repo |
 
 #### Inputs
 
 | Input | Default | Description |
 |---|---|---|
 | `runs-on` | `self-hosted` | Runner label(s) to target. |
-| `profile` | `pr` | `pr` = fast checks (`gitleaks`, `zizmor`, `opengrep`, language scanners); `full` = adds `trivy`, `osv-scanner`, `npm-audit`, `clamscan`. |
-| `scan-scope` | `auto` | `auto` = `diff` on PR events and `full` elsewhere; `diff` = opt out to diff scan; `full` = opt in to full-repo scan. |
+| `profile` | `lite` | `lite` = fast checks (`gitleaks`, `zizmor`, `opengrep`, language scanners); `full` = adds `trivy`, `osv-scanner`, `npm-audit`, `clamscan`. *(Deprecated alias: `pr` → `lite`.)* |
+| `scan-scope` | `auto` | Which files/commits to scan: `auto` = `diff` on PR events and `full` elsewhere; `diff` = changed files only; `full` = entire repo. |
 | `fail-on-severity` | `high` | Minimum rated severity that fails the job: `critical`, `high`, `medium`, `low`, `info` (alias `all`), or `none`. |
 | `fail-on-unrated` | `default` | Controls `UNRATED` findings: `default` (`gitleaks, govulncheck, lockfile-lint, cargo-deny`, or empty when `fail-on-severity: none`), `all`, `none`, or CSV (`default,+tool,-tool`). `ruff` is warn-only by default. |
-| `fail-on-findings` | `true` | Legacy master switch. `false` disables job failure (report-only). Deprecated in favor of `fail-on-severity: none`. |
+| `pr-comment` | `true` | Post/update an idempotent PR comment when blocking findings occur (requires caller `pull-requests: write`). No-op on non-PR events. |
 | `trivy-severity` | `''` | Optional comma-separated Trivy severity filter. When empty, Trivy emits all severities and `fail-on-severity` gates. |
 | `offline-db` | `true` | Use the baked weekly DBs under `/opt/security-dbs`. |
 
-> **Migration note (`@v1`):** Existing callers with `fail-on-findings: false`
-> remain report-only with no changes. Default PR runs are now diff-scoped,
-> default gating is `HIGH`+ plus `{gitleaks, govulncheck, lockfile-lint,
-> cargo-deny}`, and `ruff` is warn-only by default. To restore failing on every
-> finding, set `fail-on-severity: info` and `fail-on-unrated: all`.
+#### PR comments
+
+When `pr-comment: true` (default) on `pull_request` / `pull_request_target` events, the workflow manages a single comment per canonical profile (`lite` or `full`) using a hidden HTML marker:
+
+- **Blocking run (`should_fail: true`):** Creates a comment (or updates the existing one in place) listing blocking findings sorted by severity, clickable file:line links, remediation guidance, and links to the workflow run and uploaded report artifact. Secret values are never included.
+- **Clean / advisory run (`should_fail: false`):** Never creates a comment. If an earlier blocking comment exists for the same profile, it is updated in place to a compact `✅ Security scan resolved` note (repeat runs on the same clean commit skip the update).
+- **Permissions & forks:** Calling PR jobs should grant `permissions: { contents: read, pull-requests: write }`. If a caller omits `pull-requests: write` or runs on a fork PR with a read-only `GITHUB_TOKEN`, the comment step logs a `::warning::` and exits `0` so the real security gate status is never masked.
+
+> **Migration notes (`@v1`):**
+> - **`fail-on-findings` removed (breaking):** Callers passing `fail-on-findings: false` must replace it with `fail-on-severity: none` (and optionally `fail-on-unrated: none` for explicitness). Callers passing `fail-on-findings: true` should delete the line (or set `fail-on-severity: info` + `fail-on-unrated: all` to fail on every finding). Under partial unrated-only gating (`fail-on-severity: none` with an explicit `fail-on-unrated` tool list), a crashed gated tool now fails closed instead of warning.
+> - **`profile: pr` renamed to `profile: lite`:** `lite` is now the default and canonical name; `pr` still works as a deprecated alias with a warning and will be removed in `@v2`. Artifact names now use `security-reports-lite` / `security-reports-full`.
+> - **PR comments on blocking findings:** Enabled by default (`pr-comment: true`). Grant `permissions: { contents: read, pull-requests: write }` on the calling PR job so the workflow can post/update comments; without it, the scan still gates normally and logs a warning.
 
 Standard ignore files are respected: `.gitleaksignore`, `.trivyignore`,
 `.semgrepignore` (Opengrep), `osv-scanner.toml`, `.bandit`, `deny.toml`
