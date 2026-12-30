@@ -74,10 +74,21 @@ def get_embedded_scripts():
     blocks = dict(extract_run_blocks(text))
     scope_py = extract_heredoc_python(blocks["Resolve scan scope & validate inputs"])
     summary_py = extract_heredoc_python(blocks["Summary & gate"])
-    return scope_py, summary_py
+    comment_py = extract_heredoc_python(blocks["Comment on PR"])
+    return scope_py, summary_py, comment_py
 
 
-SCOPE_PY, SUMMARY_PY = get_embedded_scripts()
+def get_missing_gate_bash_guard():
+    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    blocks = dict(extract_run_blocks(text))
+    s = blocks["Summary & gate"]
+    idx = s.rfind("if [ -f reports/gate-result.json ]; then")
+    assert idx >= 0, "Could not find missing gate-result.json bash guard"
+    return s[idx:]
+
+
+SCOPE_PY, SUMMARY_PY, COMMENT_PY = get_embedded_scripts()
+MISSING_GATE_GUARD = get_missing_gate_bash_guard()
 
 
 def run_summary(reports_dir, env_overrides=None):
@@ -88,7 +99,6 @@ def run_summary(reports_dir, env_overrides=None):
             "SUMMARY_PROFILE": "full",
             "REPO_URL": "https://github.com/org/repo",
             "HEAD_SHA": "abc1234",
-            "FAIL_ON_FINDINGS": "true",
             "FAIL_ON_SEVERITY": "high",
             "FAIL_ON_UNRATED": "default",
             "DB_UPDATED_AT_PATH": str(pathlib.Path(reports_dir) / "NO_UPDATED_AT"),
@@ -396,7 +406,7 @@ class TestMatrixA(unittest.TestCase):
 
 
 class TestMatrixB(unittest.TestCase):
-    """7-case threshold x unrated x legacy gating matrix."""
+    """Threshold x unrated gating matrix, advisory equivalence, and fail-on-findings removal."""
 
     def _make_mixed_fixture(self, td):
         r = pathlib.Path(td)
@@ -439,25 +449,28 @@ class TestMatrixB(unittest.TestCase):
         )
         return r
 
+    def test_fail_on_findings_removed_from_workflow(self):
+        wf_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("fail-on-findings", wf_text)
+
     def test_matrix_b_cases(self):
         cases = [
-            # (name, fail_on_findings, sev, unrated, expected_fail, expected_gated)
-            ("B1 default high+default", "true", "high", "default", True, 3),
-            ("B2 critical+none", "true", "critical", "none", True, 1),
-            ("B3 medium+default,+ruff", "true", "medium", "default,+ruff", True, 7),
-            ("B4 high+all", "true", "high", "all", True, 6),
-            ("B5 none+default", "true", "none", "default", False, 0),
-            ("B6 none+gitleaks", "true", "none", "gitleaks", True, 1),
-            ("B7 legacy false", "false", "low", "all", False, 0),
+            # (name, sev, unrated, expected_fail, expected_gated, expected_advisory)
+            ("B1 default high+default", "high", "default", True, 3, False),
+            ("B2 critical+none", "critical", "none", True, 1, False),
+            ("B3 medium+default,+ruff", "medium", "default,+ruff", True, 7, False),
+            ("B4 high+all", "high", "all", True, 6, False),
+            ("B5 none+default", "none", "default", False, 0, True),
+            ("B6 none+gitleaks", "none", "gitleaks", True, 1, False),
+            ("B7 none+none", "none", "none", False, 0, True),
         ]
-        for name, fof, sev, unr, exp_fail, exp_gated in cases:
+        for name, sev, unr, exp_fail, exp_gated, exp_adv in cases:
             with self.subTest(name=name):
                 with tempfile.TemporaryDirectory() as td:
                     r = self._make_mixed_fixture(td)
                     md, gate = run_summary(
                         r,
                         {
-                            "FAIL_ON_FINDINGS": fof,
                             "FAIL_ON_SEVERITY": sev,
                             "FAIL_ON_UNRATED": unr,
                         },
@@ -465,8 +478,63 @@ class TestMatrixB(unittest.TestCase):
                     self.assertNotIn("TOPSECRET", md)
                     self.assertEqual(gate["should_fail"], exp_fail, f"{name}: {gate}")
                     self.assertEqual(gate["gated_count"], exp_gated, f"{name}: {gate}")
-                    if fof == "false":
-                        self.assertIn("fail-on-findings: false", md)
+                    self.assertEqual(gate["advisory"], exp_adv, f"{name}: {gate}")
+                    if exp_adv:
+                        self.assertIn("advisory (report-only", md)
+
+    def test_advisory_mode_with_crashed_scanner(self):
+        for unr in ("none", "default"):
+            with self.subTest(fail_on_unrated=unr):
+                with tempfile.TemporaryDirectory() as td:
+                    r = self._make_mixed_fixture(td)
+                    write_text(r / "outcomes.txt", "trivy=1\nbandit=1\nclamav=2\ngitleaks=1\nruff=1\nosv=1\n")
+                    write_text(r / "clamscan.txt", "Scanning...\nKilled\n")
+                    md, gate = run_summary(r, {"FAIL_ON_SEVERITY": "none", "FAIL_ON_UNRATED": unr})
+                    self.assertFalse(gate["should_fail"])
+                    self.assertTrue(gate["advisory"])
+                    self.assertEqual(gate["gated_count"], 0)
+                    self.assertEqual(gate["error_tools"], ["clamav"])
+                    self.assertIn("0 (error)", md)
+
+    def test_partial_unrated_gating_scanner_crash(self):
+        # Gated tool crash -> should_fail=True
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_text(r / "outcomes.txt", "gitleaks=2\n")
+            md, gate = run_summary(r, {"FAIL_ON_SEVERITY": "none", "FAIL_ON_UNRATED": "gitleaks"})
+            self.assertTrue(gate["should_fail"])
+            self.assertFalse(gate["advisory"])
+            self.assertEqual(gate["error_tools"], ["gitleaks"])
+            self.assertIn("**error**", md)
+
+        # Non-gated tool crash -> should_fail=False
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_text(r / "outcomes.txt", "trivy=2\n")
+            md, gate = run_summary(r, {"FAIL_ON_SEVERITY": "none", "FAIL_ON_UNRATED": "gitleaks"})
+            self.assertFalse(gate["should_fail"])
+            self.assertFalse(gate["advisory"])
+            self.assertEqual(gate["error_tools"], ["trivy"])
+            self.assertIn("0 (error)", md)
+
+    def test_missing_gate_result_bash_guard(self):
+        cases = [
+            ("none", "none", 0, "::warning::"),
+            ("none", "default", 0, "::warning::"),
+            ("NONE", "", 0, "::warning::"),
+            ("none", "gitleaks", 1, "::error::"),
+            ("high", "default", 1, "::error::"),
+            ("critical", "none", 1, "::error::"),
+        ]
+        for sev, unr, exp_rc, exp_tag in cases:
+            with self.subTest(sev=sev, unr=unr):
+                with tempfile.TemporaryDirectory() as td:
+                    env = os.environ.copy()
+                    env["FAIL_ON_SEVERITY"] = sev
+                    env["FAIL_ON_UNRATED"] = unr
+                    res = subprocess.run(["bash", "-c", MISSING_GATE_GUARD], cwd=td, env=env, capture_output=True, text=True)
+                    self.assertEqual(res.returncode, exp_rc, f"{sev}/{unr}: stdout={res.stdout} stderr={res.stderr}")
+                    self.assertIn(exp_tag, res.stdout + res.stderr)
 
 
 class TestMatrixC(unittest.TestCase):
@@ -508,7 +576,7 @@ class TestMatrixC(unittest.TestCase):
                 "INPUT_SCAN_SCOPE": "auto",
                 "INPUT_FAIL_ON_SEVERITY": "high",
                 "INPUT_FAIL_ON_UNRATED": "default",
-                "INPUT_PROFILE": "pr",
+                "INPUT_PROFILE": "lite",
                 "EVENT_NAME": "push",
                 "PR_BASE_SHA": "",
                 "PR_HEAD_SHA": "",
@@ -596,6 +664,523 @@ class TestMatrixC(unittest.TestCase):
             res, _ = self._run_scope(repo, {"EVENT_NAME": "push", "INPUT_SCAN_SCOPE": "banana"})
             self.assertEqual(res.returncode, 1)
             self.assertIn("Invalid scan-scope", res.stderr)
+
+    def test_profile_validation_and_alias(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _, _ = self._init_repo(td)
+
+            # Empty -> lite, no warning
+            res, out = self._run_scope(repo, {"INPUT_PROFILE": ""})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(out["profile"], "lite")
+            self.assertNotIn("::warning::", res.stderr)
+
+            # Canonical lite / FULL
+            res, out = self._run_scope(repo, {"INPUT_PROFILE": "lite"})
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(out["profile"], "lite")
+            self.assertNotIn("::warning::", res.stderr)
+
+            res, out = self._run_scope(repo, {"INPUT_PROFILE": "FULL"})
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(out["profile"], "full")
+            self.assertNotIn("::warning::", res.stderr)
+
+            # Deprecated alias pr -> lite + warning
+            res, out = self._run_scope(repo, {"INPUT_PROFILE": "pr"})
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(out["profile"], "lite")
+            self.assertIn("::warning::", res.stderr)
+            self.assertIn("deprecated", res.stderr)
+
+            # Invalid profile -> exit 1
+            res, _ = self._run_scope(repo, {"INPUT_PROFILE": "fast"})
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("::error::Invalid profile", res.stderr)
+
+
+class TestMatrixD(unittest.TestCase):
+    """PR comment rendering, remediation, secret-safety, truncation, and mock-gh API lifecycle."""
+
+    def _run_comment_script(self, reports_dir, bin_dir=None, env_overrides=None):
+        env = os.environ.copy()
+        if bin_dir:
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env.update(
+            {
+                "GH_TOKEN": "ghs_test_token",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_REPOSITORY": "org/repo",
+                "GITHUB_RUN_ID": "123456",
+                "EVENT_NAME": "pull_request",
+                "PR_NUMBER": "42",
+                "PR_HEAD_REPO": "org/repo",
+                "HEAD_SHA": "def5678901234567890abcdef1234567890abcde",
+                "ARTIFACT_URL": "https://github.com/org/repo/actions/runs/123456/artifacts/789",
+            }
+        )
+        if env_overrides:
+            env.update(env_overrides)
+        res = subprocess.run(
+            [sys.executable, "-c", COMMENT_PY, str(reports_dir)],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(reports_dir),
+        )
+        return res
+
+    def _make_mock_gh(self, td, responses):
+        """Create a mock `gh` executable on PATH that logs calls and returns scripted responses."""
+        bin_dir = pathlib.Path(td) / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        log_path = pathlib.Path(td) / "gh_calls.json"
+        spec_path = pathlib.Path(td) / "gh_responses.json"
+        write_json(spec_path, responses)
+        write_json(log_path, [])
+
+        shim = bin_dir / "gh"
+        shim.write_text(
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+
+log_path = pathlib.Path({str(log_path)!r})
+spec_path = pathlib.Path({str(spec_path)!r})
+args = sys.argv[1:]
+payload = None
+if "--input" in args:
+    idx = args.index("--input")
+    if idx + 1 < len(args):
+        p = pathlib.Path(args[idx + 1])
+        if p.is_file():
+            payload = json.loads(p.read_text(encoding="utf-8"))
+
+calls = json.loads(log_path.read_text(encoding="utf-8"))
+calls.append({{"args": args, "payload": payload}})
+log_path.write_text(json.dumps(calls), encoding="utf-8")
+
+responses = json.loads(spec_path.read_text(encoding="utf-8"))
+resp = responses.pop(0) if responses else {{"rc": 0, "stdout": "[]", "stderr": ""}}
+spec_path.write_text(json.dumps(responses), encoding="utf-8")
+
+sys.stdout.write(resp.get("stdout", ""))
+sys.stderr.write(resp.get("stderr", ""))
+sys.exit(int(resp.get("rc", 0)))
+""",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+        return bin_dir, log_path
+
+    def test_multitool_rendering_remediation_and_secret_safety(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_text(
+                r / "outcomes.txt",
+                "\n".join([
+                    "bandit=1", "gitleaks=1", "trivy=1", "osv=1", "cargo-audit=1",
+                    "npm-audit=1", "zizmor=1", "gosec=1", "govulncheck=3",
+                    "clamav=1", "opengrep=1", "ruff=1",
+                ]) + "\n",
+            )
+            write_json(
+                r / "scope.json",
+                {
+                    "mode": "diff",
+                    "event": "pull_request",
+                    "diff_base": "abc1234567890",
+                    "diff_head": "def5678901234",
+                    "changed_count": 5,
+                    "link_sha": "def5678901234567890abcdef1234567890abcde",
+                },
+            )
+            write_json(
+                r / "bandit.json",
+                {
+                    "results": [
+                        {"test_id": "B602", "issue_severity": "HIGH", "filename": "app/run.py", "line_number": 42, "issue_text": "shell=True", "more_info": "https://bandit.readthedocs.io/b602"},
+                        {"test_id": "B307", "issue_severity": "HIGH", "filename": "app/eval.py", "line_number": 7, "issue_text": "eval call"},
+                        {"test_id": "B301", "issue_severity": "HIGH", "filename": "app/p.py", "line_number": 3, "issue_text": "pickle load"},
+                        {"test_id": "B324", "issue_severity": "HIGH", "filename": "app/h.py", "line_number": 9, "issue_text": "md5 hash"},
+                    ]
+                },
+            )
+            write_json(
+                r / "gitleaks.json",
+                [{"RuleID": "github-pat", "Description": "GitHub Personal Access Token", "File": "cfg.py", "StartLine": 12, "Secret": "ghp_CANARYSECRET123456", "Match": "ghp_CANARYSECRET123456"}],
+            )
+            write_json(
+                r / "trivy.json",
+                {
+                    "SchemaVersion": 2,
+                    "Results": [
+                        {
+                            "Target": "package-lock.json",
+                            "Vulnerabilities": [
+                                {"VulnerabilityID": "CVE-2021-23337", "Severity": "HIGH", "PkgName": "lodash", "InstalledVersion": "4.17.20", "FixedVersion": "4.17.21", "Title": "cmd injection", "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2021-23337"},
+                                {"VulnerabilityID": "CVE-2024-99999", "Severity": "HIGH", "PkgName": "unfixed-pkg", "InstalledVersion": "0.1.0", "FixedVersion": "", "Title": "no fix yet"},
+                            ],
+                            "Misconfigurations": [
+                                {"ID": "DS002", "Severity": "HIGH", "Title": "Root user", "Resolution": "Set USER nonroot", "PrimaryURL": "https://avd.aquasec.com/misconfig/ds002"},
+                            ],
+                            "Secrets": [
+                                {"RuleID": "aws-key", "Severity": "HIGH", "Category": "AWS", "Title": "AWS key", "StartLine": 4, "Match": "AKIAIOSFODNN7CANARY", "Code": {"Lines": [{"Content": "AKIAIOSFODNN7CANARY"}]}},
+                            ],
+                        }
+                    ],
+                },
+            )
+            write_json(
+                r / "osv.json",
+                {
+                    "results": [
+                        {
+                            "packages": [
+                                {
+                                    "package": {"name": "urllib3", "ecosystem": "PyPI"},
+                                    "groups": [{"ids": ["GHSA-OSV-1"], "max_severity": "7.5"}],
+                                    "vulnerabilities": [
+                                        {
+                                            "id": "GHSA-OSV-1",
+                                            "summary": "header leak",
+                                            "affected": [
+                                                {
+                                                    "package": {"name": "urllib3"},
+                                                    "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": ">=0.6.14"}]}],
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                },
+            )
+            write_json(
+                r / "cargo-audit.json",
+                {
+                    "vulnerabilities": {
+                        "list": [
+                            {
+                                "advisory": {"id": "RUSTSEC-2024-0001", "title": "oob", "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+                                "package": {"name": "smallvec", "version": "1.0.0"},
+                                "versions": {"patched": [">=1.6.1"]},
+                            }
+                        ]
+                    }
+                },
+            )
+            write_json(
+                r / "npm-audit.json",
+                {
+                    "vulnerabilities": {
+                        "semver": {
+                            "severity": "high",
+                            "range": "<7.5.2",
+                            "via": [{"title": "ReDoS", "url": "https://github.com/advisories/GHSA-c2qf-rxjj-qqgw"}],
+                            "fixAvailable": {"name": "semver", "version": "7.5.2", "isSemVerMajor": True},
+                        },
+                        "legacy-pkg": {
+                            "severity": "high",
+                            "range": "*",
+                            "via": [{"title": "unfixed"}],
+                            "fixAvailable": False,
+                        },
+                    }
+                },
+            )
+            write_json(
+                r / "zizmor.json",
+                [
+                    {"ident": "unpinned-uses", "desc": "unpinned action", "determinations": {"severity": "High"}, "ignored": False, "locations": [{"symbolic": {"key": {"Local": {"verbatim_path": ".github/workflows/ci.yml"}}}, "concrete": {"location": {"start_point": {"row": 9}}}}]},
+                    {"ident": "excessive-permissions", "desc": "too broad", "determinations": {"severity": "High"}, "ignored": False, "locations": []},
+                ],
+            )
+            write_json(
+                r / "gosec.json",
+                {
+                    "Issues": [
+                        {"rule_id": "G101", "severity": "HIGH", "file": "main.go", "line": "5", "details": "hardcoded cred", "cwe": {"url": "https://cwe.mitre.org/data/definitions/798.html"}},
+                        {"rule_id": "G201", "severity": "HIGH", "file": "db.go", "line": "14", "details": "sql fmt"},
+                    ]
+                },
+            )
+            # Multi-line pretty-printed govulncheck JSON stream (exercises raw_decode fix)
+            gv_stream = (
+                json.dumps({"osv": {"id": "GO-2024-1234", "summary": "net/http bug"}}, indent=2)
+                + "\n"
+                + json.dumps({"finding": {"osv": "GO-2024-1234", "fixed_version": "v1.22.3", "trace": [{"module": "stdlib", "function": "ListenAndServe"}]}}, indent=2)
+                + "\n"
+            )
+            write_text(r / "govulncheck-0.jsonl", gv_stream)
+            write_text(r / "clamscan.txt", "bad.bin: Eicar-Signature FOUND\nInfected files: 1\n")
+            write_json(
+                r / "opengrep.json",
+                {
+                    "results": [
+                        {
+                            "check_id": "python.lang.security.use-of-md5",
+                            "path": "hash.py",
+                            "start": {"line": 3},
+                            "extra": {
+                                "severity": "ERROR",
+                                "message": "weak hash",
+                                "lines": "TOP_SECRET_LINE",
+                                "metadata": {"references": ["https://owasp.org/md5"]},
+                            },
+                        }
+                    ]
+                },
+            )
+            write_json(r / "ruff.json", [{"code": "S602", "message": "subprocess shell", "filename": "s.py", "location": {"row": 5}}])
+
+            _, gate = run_summary(
+                r,
+                {
+                    "SUMMARY_PROFILE": "full",
+                    "HEAD_SHA": "def5678901234567890abcdef1234567890abcde",
+                    "FAIL_ON_UNRATED": "default,+ruff",
+                },
+            )
+            gate_text = (r / "gate-result.json").read_text(encoding="utf-8")
+            self.assertTrue(gate["should_fail"])
+            self.assertEqual(gate["profile"], "full")
+            self.assertIn("blocking_findings", gate)
+
+            # Render via mock gh CREATE
+            bin_dir, log_path = self._make_mock_gh(r, [
+                {"rc": 0, "stdout": "[[]]"},
+                {"rc": 0, "stdout": json.dumps({"id": 100})},
+            ])
+            res = self._run_comment_script(r, bin_dir=bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(calls), 2)
+            body = calls[1]["payload"]["body"]
+
+            self.assertTrue(body.startswith("<!-- security-scan:comment:v1:profile=full -->\n"))
+            self.assertIn("/blob/def5678901234567890abcdef1234567890abcde/app/run.py#L42", body)
+            for needle in (
+                "4.17.21", ">=0.6.14", "v1.22.3", "shell=False",
+                "ast.literal_eval", "pickle", "sha256", "40-char commit SHA",
+                "parameterized queries", "Quarantine/remove",
+            ):
+                self.assertIn(needle, body, f"Missing '{needle}' in comment body:\n{body}")
+
+            # Secret-safety assertions
+            for canary in ("ghp_CANARYSECRET123456", "AKIAIOSFODNN7CANARY", "TOP_SECRET_LINE"):
+                self.assertNotIn(canary, gate_text)
+                self.assertNotIn(canary, body)
+
+    def test_scanner_error_only_comment(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_json(
+                r / "gate-result.json",
+                {
+                    "should_fail": True,
+                    "advisory": False,
+                    "profile": "full",
+                    "gated_count": 0,
+                    "total_count": 0,
+                    "error_tools": ["clamav"],
+                    "summary": "scanner errors: clamav",
+                    "policy": {"fail_on_severity": "high", "fail_on_unrated": ["gitleaks"]},
+                    "scope": {"mode": "diff", "event": "pull_request", "diff_base": "aaa1111", "diff_head": "bbb2222", "changed_count": 2, "link_sha": "bbb2222"},
+                    "blocking_findings": [],
+                },
+            )
+            bin_dir, log_path = self._make_mock_gh(r, [
+                {"rc": 0, "stdout": "[[]]"},
+                {"rc": 0, "stdout": "{}"},
+            ])
+            res = self._run_comment_script(r, bin_dir=bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            body = json.loads(log_path.read_text(encoding="utf-8"))[1]["payload"]["body"]
+            self.assertNotIn("### Blocking findings", body)
+            self.assertIn("### Scanner execution errors", body)
+            self.assertIn("4 GB RAM", body)
+
+    def test_truncation_structural_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            findings = []
+            tools = ["bandit", "trivy", "osv", "gosec"]
+            for i in range(200):
+                findings.append(
+                    {
+                        "tool": tools[i % 4],
+                        "id": f"RULE-{i}",
+                        "sev": "HIGH",
+                        "score": 8.0,
+                        "source": "",
+                        "loc": f"path/to/very/long/file_{i}.py:{i}",
+                        "msg": "Verbose security finding description " * 10,
+                        "pkg": "pkg",
+                        "fix": "1.2.3",
+                        "url": "https://example.com/advisory/" + str(i),
+                        "kind": "vuln",
+                    }
+                )
+            write_json(
+                r / "gate-result.json",
+                {
+                    "should_fail": True,
+                    "advisory": False,
+                    "profile": "full",
+                    "gated_count": 200,
+                    "total_count": 200,
+                    "error_tools": [],
+                    "summary": "200 blocking findings",
+                    "policy": {"fail_on_severity": "high", "fail_on_unrated": []},
+                    "scope": {"mode": "full", "event": "pull_request", "changed_count": 0, "link_sha": "abcdef1234567"},
+                    "blocking_findings": findings,
+                },
+            )
+            bin_dir, log_path = self._make_mock_gh(r, [
+                {"rc": 0, "stdout": "[[]]"},
+                {"rc": 0, "stdout": "{}"},
+            ])
+            res = self._run_comment_script(r, bin_dir=bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            body = json.loads(log_path.read_text(encoding="utf-8"))[1]["payload"]["body"]
+            self.assertLessEqual(len(body), 65_536)
+            self.assertLessEqual(len(body), 60_000)
+            self.assertTrue(body.startswith("<!-- security-scan:comment:v1:profile=full -->\n"))
+            self.assertRegex(body, r"Showing \d+ of 200 blocking findings")
+
+    def test_mock_gh_lifecycle_create_update_resolve_noop_errors(self):
+        sha = "def5678901234567890abcdef1234567890abcde"
+        blocking_gate = {
+            "should_fail": True,
+            "advisory": False,
+            "profile": "lite",
+            "gated_count": 1,
+            "total_count": 1,
+            "error_tools": [],
+            "summary": "1 blocking finding",
+            "policy": {"fail_on_severity": "high", "fail_on_unrated": ["gitleaks"]},
+            "scope": {"mode": "diff", "event": "pull_request", "diff_base": "aaa1111", "diff_head": sha, "changed_count": 1, "link_sha": sha},
+            "blocking_findings": [
+                {"tool": "bandit", "id": "B602", "sev": "HIGH", "score": None, "source": "", "loc": "a.py:1", "msg": "shell", "pkg": "", "fix": "", "url": "", "kind": ""}
+            ],
+        }
+        clean_gate = dict(blocking_gate, should_fail=False, gated_count=0, total_count=0, blocking_findings=[])
+
+        # 1. Create
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_json(r / "gate-result.json", blocking_gate)
+            bin_dir, log_path = self._make_mock_gh(r, [
+                {"rc": 0, "stdout": "[[]]"},
+                {"rc": 0, "stdout": json.dumps({"id": 10})},
+            ])
+            res = self._run_comment_script(r, bin_dir=bin_dir, env_overrides={"HEAD_SHA": sha})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(calls), 2)
+            self.assertIn("POST", calls[1]["args"])
+            self.assertIn("repos/org/repo/issues/42/comments", calls[1]["args"])
+
+        # 2. Paginated update + anti-hijack
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_json(r / "gate-result.json", blocking_gate)
+            marker = "<!-- security-scan:comment:v1:profile=lite -->"
+            pages = [
+                [{"id": 111, "user": {"login": "evil-human"}, "body": f"{marker}\nquoted by human"}],
+                [{"id": 222, "user": {"login": "github-actions[bot]"}, "body": f"{marker}\nold bot comment"}],
+            ]
+            bin_dir, log_path = self._make_mock_gh(r, [
+                {"rc": 0, "stdout": json.dumps(pages)},
+                {"rc": 0, "stdout": json.dumps({"id": 222})},
+            ])
+            res = self._run_comment_script(r, bin_dir=bin_dir, env_overrides={"HEAD_SHA": sha})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(calls), 2)
+            self.assertIn("PATCH", calls[1]["args"])
+            self.assertIn("repos/org/repo/issues/comments/222", calls[1]["args"])
+
+        # 3. Resolve stale comment
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_json(r / "gate-result.json", clean_gate)
+            marker = "<!-- security-scan:comment:v1:profile=lite -->"
+            pages = [[{"id": 222, "user": {"login": "github-actions[bot]"}, "body": f"{marker}\n<!-- security-scan:state=blocking:sha=old -->\nblocked"}]]
+            bin_dir, log_path = self._make_mock_gh(r, [
+                {"rc": 0, "stdout": json.dumps(pages)},
+                {"rc": 0, "stdout": json.dumps({"id": 222})},
+            ])
+            res = self._run_comment_script(r, bin_dir=bin_dir, env_overrides={"HEAD_SHA": sha})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(calls), 2)
+            self.assertIn("PATCH", calls[1]["args"])
+            body = calls[1]["payload"]["body"]
+            self.assertIn("✅ Security scan resolved", body)
+            self.assertIn(f"<!-- security-scan:state=resolved:sha={sha} -->", body)
+
+        # 4. Idempotent resolved re-run (same sha -> 0 writes)
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_json(r / "gate-result.json", clean_gate)
+            marker = "<!-- security-scan:comment:v1:profile=lite -->"
+            pages = [[{"id": 222, "user": {"login": "github-actions[bot]"}, "body": f"{marker}\n<!-- security-scan:state=resolved:sha={sha} -->\nresolved"}]]
+            bin_dir, log_path = self._make_mock_gh(r, [{"rc": 0, "stdout": json.dumps(pages)}])
+            res = self._run_comment_script(r, bin_dir=bin_dir, env_overrides={"HEAD_SHA": sha})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(calls), 1)  # GET only
+
+        # 5. Clean PR with no existing comment (0 writes)
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_json(r / "gate-result.json", clean_gate)
+            bin_dir, log_path = self._make_mock_gh(r, [{"rc": 0, "stdout": "[[]]"}])
+            res = self._run_comment_script(r, bin_dir=bin_dir, env_overrides={"HEAD_SHA": sha})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(calls), 1)  # GET only
+
+        # 6. HTTP 403 same-repo
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_json(r / "gate-result.json", blocking_gate)
+            bin_dir, _ = self._make_mock_gh(r, [
+                {"rc": 1, "stderr": "gh: Resource not accessible by integration (HTTP 403)"},
+            ])
+            res = self._run_comment_script(r, bin_dir=bin_dir, env_overrides={"IS_FORK": "false"})
+            self.assertEqual(res.returncode, 0)
+            self.assertIn("::warning::", res.stderr)
+            self.assertIn("pull-requests: write", res.stderr)
+
+        # 7. HTTP 403 fork PR
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_json(r / "gate-result.json", blocking_gate)
+            bin_dir, _ = self._make_mock_gh(r, [
+                {"rc": 1, "stderr": "gh: Resource not accessible by integration (HTTP 403)"},
+            ])
+            res = self._run_comment_script(r, bin_dir=bin_dir, env_overrides={"IS_FORK": "true"})
+            self.assertEqual(res.returncode, 0)
+            self.assertIn("::warning::", res.stderr)
+            self.assertIn("fork PR", res.stderr)
+
+        # 8. Transient HTTP 502 then 200 retry succeeds
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_json(r / "gate-result.json", blocking_gate)
+            bin_dir, log_path = self._make_mock_gh(r, [
+                {"rc": 1, "stderr": "gh: Bad Gateway (HTTP 502)"},
+                {"rc": 0, "stdout": "[[]]"},
+                {"rc": 0, "stdout": json.dumps({"id": 99})},
+            ])
+            res = self._run_comment_script(r, bin_dir=bin_dir, env_overrides={"HEAD_SHA": sha})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(calls), 3)  # GET(502), GET(200), POST(200)
 
 
 if __name__ == "__main__":
