@@ -1819,6 +1819,11 @@ jobs:
               print(f"::error::Security scan failed: {res.get('summary', 'blocking findings')} (policy: fail-on-severity={sev}, fail-on-unrated={unr}).")
               sys.exit(1)
           PYEOF
+          elif [ "$FAIL_ON_FINDINGS" = "false" ]; then
+            echo "::warning::Summary generator produced no gate-result.json; advisory mode (fail-on-findings=false), not failing."
+          else
+            echo "::error::Summary generator produced no gate-result.json; treating as failure (fail-closed)."
+            exit 1
           fi
 
       - name: Upload reports
