@@ -2051,7 +2051,7 @@ jobs:
           ZIZMOR_REMEDIATION = {
               "unpinned-uses": "Action referenced by mutable tag/branch. Pin to a full 40-char commit SHA with a version comment (e.g. `uses: org/action@<sha> # v4`).",
               "excessive-permissions": "Overly broad `GITHUB_TOKEN` permissions. Declare explicit minimal `permissions:` (e.g. `contents: read`; add `pull-requests: write` only on jobs that need it).",
-              "template-injection": "Untrusted `${{ github.event.* }}` expression interpolated directly into `run:` shell code. Pass via an intermediate `env:` variable and double-quote `\"$VAR\"`.",
+              "template-injection": "Untrusted `\x24{{ github.event.* }}` expression interpolated directly into `run:` shell code. Pass via an intermediate `env:` variable and double-quote `\"$VAR\"`.",
               "dangerous-triggers": "Privileged trigger (`pull_request_target` / `workflow_run`) exposes secrets/write tokens. Switch to `pull_request` or ensure untrusted PR head code is never checked out or executed.",
               "artipacked": "Persisted git credentials in `.git/config` can leak into artifacts. Set `persist-credentials: false` on `actions/checkout`.",
               "impostor-commit": "Action SHA does not belong to the referenced repo's tags/branches. Re-pin to a verified release commit SHA from upstream.",
