@@ -4,9 +4,9 @@ name: security-scan
 # GitHub's SARIF/code-scanning uploads for third-party tools, so results go
 # to $GITHUB_STEP_SUMMARY + job artifacts, and failures gate via exit code.
 # Scanner steps never exit non-zero on findings: they record their exit
-# code in reports/outcomes.txt and the summary step gates on that, so a
-# scan with findings produces no per-step failure annotations (the
-# summary step emits a single ::error:: only when actually gating).
+# code (or skipped:<reason>) in reports/outcomes.txt and the summary step
+# gates once via reports/gate-result.json, emitting a single ::error::
+# only when actually blocking.
 # Call it from a private repo with:
 #   uses: NextGenContributions/self-hosted-runner-image/.github/workflows/security-scan.yml@v1
 
@@ -21,14 +21,26 @@ on:
         description: 'pr = fast checks for every PR; full = everything incl. Trivy/OSV/ClamAV.'
         type: string
         default: 'pr'
+      scan-scope:
+        description: 'auto = diff on PRs and full elsewhere; diff = force diff scan; full = force full-repo scan.'
+        type: string
+        default: 'auto'
+      fail-on-severity:
+        description: 'Minimum rated severity that fails the job: critical | high | medium | low | info | all | none.'
+        type: string
+        default: 'high'
+      fail-on-unrated:
+        description: 'Which tools with UNRATED findings fail the job: default | all | none | CSV (supports default,+tool,-tool).'
+        type: string
+        default: 'default'
       fail-on-findings:
-        description: 'Fail the job when a scanner reports findings.'
+        description: 'Legacy master switch. false disables job failure (report-only). Prefer fail-on-severity: none.'
         type: boolean
         default: true
       trivy-severity:
-        description: 'Comma-separated Trivy severity threshold.'
+        description: 'Optional comma-separated Trivy severity filter. Empty emits all severities and gates via fail-on-severity.'
         type: string
-        default: 'HIGH,CRITICAL'
+        default: ''
       offline-db:
         description: 'Use the baked-in weekly DBs (/opt/security-dbs) instead of downloading fresh ones.'
         type: boolean
@@ -43,318 +55,1115 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0  # gitleaks scans full git history
+          fetch-depth: 0  # gitleaks scans full history and diff mode needs merge-base
 
-      - name: Database info
+      - name: Resolve scan scope & validate inputs
+        id: scope
+        env:
+          INPUT_SCAN_SCOPE: ${{ inputs.scan-scope }}
+          INPUT_FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}
+          INPUT_FAIL_ON_UNRATED: ${{ inputs.fail-on-unrated }}
+          INPUT_PROFILE: ${{ inputs.profile }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF_NAME: ${{ github.ref_name }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
         run: |
-          {
-            echo "## Security scan (${{ inputs.profile }})"
-            echo ""
-            echo "Baked scanner DBs updated: \`$(cat /opt/security-dbs/UPDATED_AT 2>/dev/null || echo unknown)\`"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          mkdir -p reports
+          python3 - <<'PYEOF'
+          import json, os, pathlib, subprocess, sys
+
+          ALL_TOOLS = {
+              "gitleaks", "zizmor", "opengrep", "trivy", "osv", "bandit", "ruff",
+              "gosec", "govulncheck", "cargo-audit", "cargo-deny", "lockfile-lint",
+              "npm-audit", "clamav",
+          }
+          DEFAULT_UNRATED = {"gitleaks", "govulncheck", "lockfile-lint", "cargo-deny"}
+          VALID_SCOPES = {"auto", "diff", "full"}
+          VALID_SEVS = {"critical", "high", "medium", "low", "info", "all", "none"}
+          DIFF_FILE_CAP = 500
+          ZERO_SHA = "0" * 40
+
+          def die(msg):
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          def warn(msg):
+              print(f"::warning::{msg}", file=sys.stderr)
+
+          def git(*args, check=False):
+              res = subprocess.run(["git", *args], capture_output=True, text=True)
+              if check and res.returncode != 0:
+                  return None
+              return res
+
+          def has_commit(sha):
+              if not sha or sha == ZERO_SHA:
+                  return False
+              return git("cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
+
+          def rev_parse(ref):
+              r = git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+              if r.returncode == 0 and r.stdout.strip():
+                  return r.stdout.strip()
+              return ""
+
+          def merge_base(a, b):
+              r = git("merge-base", a, b)
+              if r.returncode == 0 and r.stdout.strip():
+                  return r.stdout.strip()
+              return ""
+
+          def parse_unrated(raw):
+              val = (raw or "").strip().lower()
+              if val in ("", "default"):
+                  return "default"
+              if val in ("none", "all"):
+                  return val
+              tokens = [t.strip() for t in val.split(",") if t.strip()]
+              if not tokens:
+                  die("Invalid fail-on-unrated value: empty CSV")
+              for tok in tokens:
+                  if tok == "default":
+                      continue
+                  name = tok[1:] if tok[0] in ("+", "-") else tok
+                  if name not in ALL_TOOLS:
+                      die(f"Invalid tool ID '{name}' in fail-on-unrated '{raw}'. Valid IDs: {', '.join(sorted(ALL_TOOLS))}")
+              return val
+
+          # 1. Validate inputs
+          requested = (os.environ.get("INPUT_SCAN_SCOPE") or "").strip().lower() or "auto"
+          if requested not in VALID_SCOPES:
+              die(f"Invalid scan-scope '{requested}'. Must be one of: auto, diff, full.")
+
+          sev = (os.environ.get("INPUT_FAIL_ON_SEVERITY") or "").strip().lower() or "high"
+          if sev not in VALID_SEVS:
+              die(f"Invalid fail-on-severity '{sev}'. Must be one of: {', '.join(sorted(VALID_SEVS))}.")
+
+          unrated_norm = parse_unrated(os.environ.get("INPUT_FAIL_ON_UNRATED", "default"))
+
+          profile = (os.environ.get("INPUT_PROFILE") or "pr").strip().lower()
+          event = (os.environ.get("EVENT_NAME") or "").strip()
+          pr_base = (os.environ.get("PR_BASE_SHA") or "").strip()
+          pr_head = (os.environ.get("PR_HEAD_SHA") or "").strip()
+          push_before = (os.environ.get("PUSH_BEFORE") or "").strip()
+          github_sha = (os.environ.get("GITHUB_SHA_VAL") or "").strip()
+          default_branch = (os.environ.get("DEFAULT_BRANCH") or "main").strip()
+          ref_name = (os.environ.get("REF_NAME") or "").strip()
+          mg_base = (os.environ.get("MG_BASE_SHA") or "").strip()
+          mg_head = (os.environ.get("MG_HEAD_SHA") or "").strip()
+
+          # D5: PR events link to pull_request.head.sha; all others to github.sha
+          is_pr = event in ("pull_request", "pull_request_target")
+          link_sha = (pr_head if is_pr and pr_head else github_sha) or rev_parse("HEAD")
+
+          # 2. Resolve target mode
+          if requested == "auto":
+              mode = "diff" if is_pr else "full"
+          else:
+              mode = requested
+
+          file_mode = mode
+          diff_base = ""
+          diff_head = ""
+          gitleaks_range = ""
+          fallback_reason = ""
+          changed_files = []
+
+          if mode == "diff":
+              if is_pr:
+                  head_sha = rev_parse("HEAD")
+                  p1 = rev_parse("HEAD^1")
+                  p2 = rev_parse("HEAD^2")
+                  if p1 and p2 and (not pr_head or p2 == pr_head):
+                      # Standard refs/pull/<N>/merge checkout
+                      diff_base = p1
+                      diff_head = head_sha
+                      gitleaks_range = f"{p1}..{p2}"
+                  elif pr_base and pr_head:
+                      if not has_commit(pr_base):
+                          git("fetch", "--no-tags", "origin", pr_base)
+                      if not has_commit(pr_head):
+                          git("fetch", "--no-tags", "origin", pr_head)
+                      mb = merge_base(pr_base, pr_head)
+                      if mb:
+                          diff_base = mb
+                          diff_head = pr_head
+                          gitleaks_range = f"{mb}..{pr_head}"
+                      else:
+                          mode = "full"
+                          file_mode = "full"
+                          fallback_reason = "PR base commit could not be resolved locally"
+                          warn(f"Falling back to full scan: {fallback_reason}")
+                  else:
+                      mode = "full"
+                      file_mode = "full"
+                      fallback_reason = "PR base/head SHAs unavailable"
+                      warn(f"Falling back to full scan: {fallback_reason}")
+
+              elif event == "push":
+                  if has_commit(push_before) and github_sha and has_commit(github_sha):
+                      diff_base = push_before
+                      diff_head = github_sha
+                      gitleaks_range = f"{push_before}..{github_sha}"
+                  elif ref_name and ref_name != default_branch:
+                      base_ref = f"origin/{default_branch}"
+                      head_sha = rev_parse("HEAD")
+                      mb = merge_base(base_ref, head_sha) if head_sha else ""
+                      if mb and mb != head_sha:
+                          diff_base = mb
+                          diff_head = head_sha
+                          gitleaks_range = f"{mb}..{head_sha}"
+                      else:
+                          mode = "full"
+                          file_mode = "full"
+                          fallback_reason = "push before=0000... has no prior base commit"
+                          warn(f"Falling back to full scan: {fallback_reason}")
+                  else:
+                      mode = "full"
+                      file_mode = "full"
+                      fallback_reason = "push before=0000... has no prior base commit"
+                      warn(f"Falling back to full scan: {fallback_reason}")
+
+              elif event == "schedule":
+                  mode = "full"
+                  file_mode = "full"
+                  fallback_reason = "schedule event has no diff range"
+                  warn(f"Falling back to full scan: {fallback_reason}")
+
+              elif event == "workflow_dispatch":
+                  if ref_name and ref_name != default_branch:
+                      base_ref = f"origin/{default_branch}"
+                      head_sha = rev_parse("HEAD")
+                      mb = merge_base(base_ref, head_sha) if head_sha else ""
+                      if mb and mb != head_sha:
+                          diff_base = mb
+                          diff_head = head_sha
+                          gitleaks_range = f"{mb}..{head_sha}"
+                      else:
+                          mode = "full"
+                          file_mode = "full"
+                          fallback_reason = "workflow_dispatch has no merge-base against default branch"
+                          warn(f"Falling back to full scan: {fallback_reason}")
+                  else:
+                      mode = "full"
+                      file_mode = "full"
+                      fallback_reason = "workflow_dispatch on default branch has no diff base"
+                      warn(f"Falling back to full scan: {fallback_reason}")
+
+              elif event == "merge_group" and mg_base and mg_head and has_commit(mg_base) and has_commit(mg_head):
+                  diff_base = mg_base
+                  diff_head = mg_head
+                  gitleaks_range = f"{mg_base}..{mg_head}"
+
+              else:
+                  mode = "full"
+                  file_mode = "full"
+                  fallback_reason = f"event '{event}' has no supported diff range"
+                  warn(f"Falling back to full scan: {fallback_reason}")
+
+          # 3. Generate changed-file list when diff-scoped
+          if mode == "diff" and diff_base and diff_head:
+              raw = subprocess.check_output(
+                  ["git", "diff", "-z", "--name-only", "--diff-filter=ACMRT", diff_base, diff_head]
+              )
+              changed_files = [
+                  p for p in raw.decode("utf-8", "surrogateescape").split("\0")
+                  if p and os.path.isfile(p) and not os.path.islink(p)
+              ]
+              if len(changed_files) > DIFF_FILE_CAP:
+                  file_mode = "full"
+                  fallback_reason = f"diff exceeds {DIFF_FILE_CAP} files ({len(changed_files)}); file scanners promoted to full-tree"
+                  warn(fallback_reason)
+
+          reports = pathlib.Path("reports")
+          reports.mkdir(exist_ok=True)
+          (reports / "changed-files.nul").write_bytes(
+              b"\0".join(p.encode("utf-8", "surrogateescape") for p in changed_files)
+          )
+          (reports / "changed-files.txt").write_text(
+              "\n".join(changed_files) + ("\n" if changed_files else ""),
+              encoding="utf-8",
+          )
+
+          scope_info = {
+              "mode": mode,
+              "file_mode": file_mode,
+              "requested": requested,
+              "event": event,
+              "profile": profile,
+              "fallback_reason": fallback_reason,
+              "diff_base": diff_base,
+              "diff_head": diff_head,
+              "gitleaks_range": gitleaks_range,
+              "changed_count": len(changed_files),
+              "link_sha": link_sha,
+              "fail_on_severity": sev,
+              "fail_on_unrated": unrated_norm,
+          }
+          (reports / "scope.json").write_text(json.dumps(scope_info, indent=2), encoding="utf-8")
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as f:
+                  for k in ("mode", "file_mode", "requested", "fallback_reason", "diff_base", "diff_head", "gitleaks_range", "link_sha"):
+                      val = str(scope_info[k]).replace("\n", " ")
+                      f.write(f"{k}={val}\n")
+                  f.write(f"changed_count={len(changed_files)}\n")
+          PYEOF
 
       - name: Secrets (gitleaks)
         id: gitleaks
+        env:
+          SCAN_MODE: ${{ steps.scope.outputs.mode }}
+          GITLEAKS_RANGE: ${{ steps.scope.outputs.gitleaks_range }}
         run: |
           mkdir -p reports
-          if ! command -v gitleaks >/dev/null; then echo "gitleaks=skipped" >> reports/outcomes.txt; exit 0; fi
-          ec=0; gitleaks detect --source . --report-format json --report-path reports/gitleaks.json --exit-code 1 || ec=$?
-          echo "gitleaks=$ec" >> reports/outcomes.txt
+          if ! command -v gitleaks >/dev/null; then echo "gitleaks=skipped:no-binary" >> reports/outcomes.txt; exit 0; fi
+          if [ "$SCAN_MODE" = "diff" ] && [ -n "$GITLEAKS_RANGE" ]; then
+            commit_count=$(git rev-list --count "$GITLEAKS_RANGE" 2>/dev/null || echo 0)
+            if [ "$commit_count" -eq 0 ]; then
+              echo "gitleaks=skipped:no-targets" >> reports/outcomes.txt
+              exit 0
+            fi
+            ec=0
+            gitleaks detect --log-opts="$GITLEAKS_RANGE" --redact \
+              --report-format json --report-path reports/gitleaks.json --exit-code 1 || ec=$?
+            echo "gitleaks=$ec" >> reports/outcomes.txt
+          else
+            ec=0
+            gitleaks detect --source . --redact \
+              --report-format json --report-path reports/gitleaks.json --exit-code 1 || ec=$?
+            echo "gitleaks=$ec" >> reports/outcomes.txt
+          fi
 
       - name: Workflow hardening (zizmor)
         id: zizmor
-        if: hashFiles('.github/workflows/*.yml', '.github/workflows/*.yaml') != ''
+        env:
+          FILE_MODE: ${{ steps.scope.outputs.file_mode }}
+          OFFLINE_DB: ${{ inputs.offline-db }}
         run: |
           mkdir -p reports
-          if ! command -v zizmor >/dev/null; then echo "zizmor=skipped" >> reports/outcomes.txt; exit 0; fi
-          ec=0; zizmor --format json .github/workflows > reports/zizmor.json || ec=$?
-          echo "zizmor=$ec" >> reports/outcomes.txt
+          if ! command -v zizmor >/dev/null; then echo "zizmor=skipped:no-binary" >> reports/outcomes.txt; exit 0; fi
+          zizmor_args=(--format json)
+          [ "$OFFLINE_DB" = "true" ] && zizmor_args+=(--offline)
+          if [ "$FILE_MODE" = "diff" ]; then
+            mapfile -d '' wf_files < <(python3 -c '
+          import pathlib, re, sys
+          raw = pathlib.Path("reports/changed-files.nul").read_bytes()
+          files = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+          pat = re.compile(r"^(\.github/workflows/[^/]+\.ya?ml|\.github/actions/.+/action\.ya?ml|\.github/dependabot\.ya?ml)$")
+          matched = [p for p in files if pat.match(p)]
+          sys.stdout.buffer.write(b"\0".join(p.encode("utf-8", "surrogateescape") for p in matched))
+          ')
+            if [ "${#wf_files[@]}" -eq 0 ]; then
+              echo "zizmor=skipped:no-targets" >> reports/outcomes.txt
+              exit 0
+            fi
+            ec=0
+            zizmor "${zizmor_args[@]}" -- "${wf_files[@]}" > reports/zizmor.json || ec=$?
+            echo "zizmor=$ec" >> reports/outcomes.txt
+          else
+            if [ -d .github/workflows ] && [ -n "$(find .github/workflows -maxdepth 1 \( -name '*.yml' -o -name '*.yaml' \) -print -quit 2>/dev/null)" ]; then
+              ec=0
+              zizmor "${zizmor_args[@]}" .github/workflows > reports/zizmor.json || ec=$?
+              echo "zizmor=$ec" >> reports/outcomes.txt
+            else
+              echo "zizmor=skipped:no-targets" >> reports/outcomes.txt
+            fi
+          fi
 
       - name: SAST (opengrep)
         id: opengrep
+        env:
+          FILE_MODE: ${{ steps.scope.outputs.file_mode }}
         run: |
           mkdir -p reports
-          if ! command -v opengrep >/dev/null; then echo "opengrep=skipped" >> reports/outcomes.txt; exit 0; fi
-          # The baked ruleset root contains non-rule YAML (stats/, templates),
-          # so scan with the per-language subdirs that match this repo.
+          if ! command -v opengrep >/dev/null; then echo "opengrep=skipped:no-binary" >> reports/outcomes.txt; exit 0; fi
           rules="${OPENGREP_RULES_DIR:-/opt/security-dbs/opengrep-rules}"
-          configs=()
-          for lang in python javascript typescript go rust java ruby php c cpp csharp kotlin swift scala bash dockerfile; do
-            [ -d "$rules/$lang" ] && configs+=(--config "$rules/$lang")
-          done
-          [ "${#configs[@]}" -eq 0 ] && configs+=(--config "$rules")
-          opengrep scan "${configs[@]}" \
-            --json --output reports/opengrep.json --error . || true
-          # opengrep exits 1 on findings with --error; record, don't fail the step
-          ec=0; python3 -c "import json,sys; d=json.load(open('reports/opengrep.json')); sys.exit(1 if d.get('results') else 0)" || ec=$?
-          echo "opengrep=$ec" >> reports/outcomes.txt
+          if [ "$FILE_MODE" = "diff" ]; then
+            ec=0
+            python3 - "$rules" <<'PYEOF' || ec=$?
+          import json, os, pathlib, subprocess, sys
+          rules = pathlib.Path(sys.argv[1])
+          raw = pathlib.Path("reports/changed-files.nul").read_bytes()
+          files = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+          if not files:
+              sys.exit(42)
+
+          EXT_LANG = {
+              ".py": "python", ".pyi": "python",
+              ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+              ".ts": "typescript", ".tsx": "typescript", ".mts": "typescript", ".cts": "typescript",
+              ".go": "go",
+              ".rs": "rust",
+              ".java": "java",
+              ".rb": "ruby",
+              ".php": "php",
+              ".c": "c", ".h": "c",
+              ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".hpp": "cpp", ".hh": "cpp",
+              ".cs": "csharp",
+              ".kt": "kotlin", ".kts": "kotlin",
+              ".swift": "swift",
+              ".scala": "scala",
+              ".sh": "bash", ".bash": "bash", ".zsh": "bash",
+          }
+          ALL_LANGS = ["python", "javascript", "typescript", "go", "rust", "java", "ruby",
+                       "php", "c", "cpp", "csharp", "kotlin", "swift", "scala", "bash", "dockerfile"]
+          langs = set()
+          for f in files:
+              base = os.path.basename(f).lower()
+              ext = os.path.splitext(base)[1]
+              if base == "dockerfile" or base.startswith("dockerfile."):
+                  langs.add("dockerfile")
+              elif ext in EXT_LANG:
+                  langs.add(EXT_LANG[ext])
+
+          configs = []
+          for lang in sorted(langs):
+              d = rules / lang
+              if d.is_dir():
+                  configs += ["--config", str(d)]
+          if not configs:
+              for lang in ALL_LANGS:
+                  d = rules / lang
+                  if d.is_dir():
+                      configs += ["--config", str(d)]
+          if (rules / "generic").is_dir():
+              configs += ["--config", str(rules / "generic")]
+          if not configs:
+              configs = ["--config", str(rules)]
+
+          cmd = ["opengrep", "scan", *configs, "--json", "--output", "reports/opengrep.json", "--error", "--", *files]
+          res = subprocess.run(cmd)
+          sys.exit(res.returncode)
+          PYEOF
+            if [ "$ec" -eq 42 ]; then
+              echo "opengrep=skipped:no-targets" >> reports/outcomes.txt
+            else
+              echo "opengrep=$ec" >> reports/outcomes.txt
+            fi
+          else
+            # The baked ruleset root contains non-rule YAML (stats/, templates),
+            # so scan with the per-language subdirs that match this repo.
+            configs=()
+            for lang in python javascript typescript go rust java ruby php c cpp csharp kotlin swift scala bash dockerfile; do
+              [ -d "$rules/$lang" ] && configs+=(--config "$rules/$lang")
+            done
+            [ "${#configs[@]}" -eq 0 ] && configs+=(--config "$rules")
+            ec=0
+            opengrep scan "${configs[@]}" \
+              --json --output reports/opengrep.json --error . || ec=$?
+            echo "opengrep=$ec" >> reports/outcomes.txt
+          fi
 
       - name: Dependencies, IaC & secrets (trivy)
         id: trivy
-        if: inputs.profile == 'full'
         env:
+          PROFILE: ${{ inputs.profile }}
+          FILE_MODE: ${{ steps.scope.outputs.file_mode }}
           TRIVY_SEVERITY: ${{ inputs.trivy-severity }}
           OFFLINE_DB: ${{ inputs.offline-db }}
         run: |
           mkdir -p reports
-          if ! command -v trivy >/dev/null; then echo "trivy=skipped" >> reports/outcomes.txt; exit 0; fi
-          args=(fs --scanners vuln,misconfig,secret --severity "$TRIVY_SEVERITY"
-                --format json --output reports/trivy.json --exit-code 1)
+          if [ "$PROFILE" != "full" ]; then echo "trivy=skipped:profile" >> reports/outcomes.txt; exit 0; fi
+          if ! command -v trivy >/dev/null; then echo "trivy=skipped:no-binary" >> reports/outcomes.txt; exit 0; fi
+          eff_sev="$TRIVY_SEVERITY"
+          [ -z "$eff_sev" ] && eff_sev="UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
+          args=(fs --scanners vuln,misconfig,secret --severity "$eff_sev"
+                --format json --output "$GITHUB_WORKSPACE/reports/trivy.json" --exit-code 1)
           [ "$OFFLINE_DB" = "true" ] && args+=(--skip-db-update)
-          ec=0; trivy "${args[@]}" . || ec=$?
-          echo "trivy=$ec" >> reports/outcomes.txt
+          if [ "$FILE_MODE" = "diff" ]; then
+            stage="/tmp/trivy-diff-stage"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            ec=0
+            staged=$(python3 - "$stage" <<'PYEOF'
+          import os, pathlib, shutil, subprocess, sys
+          stage = pathlib.Path(sys.argv[1])
+          raw = pathlib.Path("reports/changed-files.nul").read_bytes()
+          files = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+          if not files:
+              print("0")
+              sys.exit(0)
+          to_stage = set(files)
+          if os.path.isfile(".trivyignore"):
+              to_stage.add(".trivyignore")
+          # Include sibling lockfiles when a manifest changed
+          siblings = {
+              "package.json": ["package-lock.json", "yarn.lock", "pnpm-lock.yaml"],
+              "Cargo.toml": ["Cargo.lock"],
+              "pyproject.toml": ["poetry.lock", "uv.lock", "Pipfile.lock"],
+          }
+          for f in list(files):
+              base = os.path.basename(f)
+              parent = os.path.dirname(f)
+              for sib in siblings.get(base, []):
+                  sp = os.path.join(parent, sib) if parent else sib
+                  if os.path.isfile(sp) and not os.path.islink(sp):
+                      to_stage.add(sp)
+          # D4: probe cp --parents -al (hardlinks) first; fall back to cp -a --parents
+          use_hardlink = None
+          for f in sorted(to_stage):
+              if not os.path.isfile(f):
+                  continue
+              if use_hardlink is None:
+                  r = subprocess.run(["cp", "--parents", "-al", f, str(stage)], capture_output=True)
+                  if r.returncode == 0:
+                      use_hardlink = True
+                      continue
+                  use_hardlink = False
+                  subprocess.run(["cp", "-a", "--parents", f, str(stage)], check=True)
+              elif use_hardlink:
+                  subprocess.run(["cp", "--parents", "-al", f, str(stage)], check=True)
+              else:
+                  subprocess.run(["cp", "-a", "--parents", f, str(stage)], check=True)
+          print(len(to_stage))
+          PYEOF
+            )
+            if [ "${staged:-0}" -eq 0 ]; then
+              rm -rf "$stage"
+              echo "trivy=skipped:no-targets" >> reports/outcomes.txt
+              exit 0
+            fi
+            (cd "$stage" && trivy "${args[@]}" .) || ec=$?
+            rm -rf "$stage"
+            echo "trivy=$ec" >> reports/outcomes.txt
+          else
+            ec=0
+            trivy "${args[@]}" . || ec=$?
+            echo "trivy=$ec" >> reports/outcomes.txt
+          fi
 
       - name: Dependency CVEs (osv-scanner)
         id: osv
-        if: inputs.profile == 'full'
+        env:
+          PROFILE: ${{ inputs.profile }}
+          FILE_MODE: ${{ steps.scope.outputs.file_mode }}
         run: |
           mkdir -p reports
-          if ! command -v osv-scanner >/dev/null; then echo "osv=skipped" >> reports/outcomes.txt; exit 0; fi
-          osv-scanner scan source -r . --format json --output reports/osv.json || true
-          osv-scanner scan source -r . --format html --output reports/osv-report.html || true
-          ec=0; python3 -c "import json,sys; d=json.load(open('reports/osv.json')); sys.exit(1 if d.get('results') else 0)" || ec=$?
-          echo "osv=$ec" >> reports/outcomes.txt
+          if [ "$PROFILE" != "full" ]; then echo "osv=skipped:profile" >> reports/outcomes.txt; exit 0; fi
+          if ! command -v osv-scanner >/dev/null; then echo "osv=skipped:no-binary" >> reports/outcomes.txt; exit 0; fi
+          if [ "$FILE_MODE" = "diff" ]; then
+            ec=0
+            python3 - <<'PYEOF' || ec=$?
+          import fnmatch, os, pathlib, subprocess, sys
+          raw = pathlib.Path("reports/changed-files.nul").read_bytes()
+          files = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+          LOCK_PATTERNS = [
+              "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "requirements*.txt",
+              "Pipfile.lock", "poetry.lock", "uv.lock", "go.mod", "Cargo.lock",
+              "Gemfile.lock", "composer.lock", "pom.xml", "gradle.lockfile",
+              "packages.lock.json", "pubspec.lock", "mix.lock", "renv.lock",
+              "conan.lock", "flake.lock", "*sbom*.json", "*.cdx.json", "*.spdx.json",
+          ]
+          locks = []
+          for f in files:
+              base = os.path.basename(f)
+              if any(fnmatch.fnmatch(base, pat) for pat in LOCK_PATTERNS):
+                  locks.append(f)
+          if not locks:
+              sys.exit(42)
+          lock_args = []
+          for lp in locks:
+              val = f":{lp}" if ":" in lp else lp
+              lock_args.append(f"--lockfile={val}")
+          r_json = subprocess.run(["osv-scanner", "scan", "source", *lock_args, "--format", "json", "--output", "reports/osv.json"])
+          subprocess.run(["osv-scanner", "scan", "source", *lock_args, "--format", "html", "--output", "reports/osv-report.html"])
+          sys.exit(r_json.returncode)
+          PYEOF
+            if [ "$ec" -eq 42 ]; then
+              echo "osv=skipped:no-targets" >> reports/outcomes.txt
+            else
+              echo "osv=$ec" >> reports/outcomes.txt
+            fi
+          else
+            ec=0
+            osv-scanner scan source -r . --format json --output reports/osv.json || ec=$?
+            osv-scanner scan source -r . --format html --output reports/osv-report.html || true
+            echo "osv=$ec" >> reports/outcomes.txt
+          fi
 
       - name: Language-specific checks (python/go/rust/node, auto-detected)
         id: lang
+        env:
+          PROFILE: ${{ inputs.profile }}
+          FILE_MODE: ${{ steps.scope.outputs.file_mode }}
         run: |
           set -u
           mkdir -p reports
           record() { echo "$1=$2" >> reports/outcomes.txt; }
-          # Python: ruff (bandit ruleset S) + bandit
-          if [ -n "$(git ls-files '*.py')" ] || [ -f pyproject.toml ] || [ -f requirements.txt ]; then
-            if command -v ruff >/dev/null; then ec=0; ruff check --select S --output-format json . > reports/ruff.json 2>/dev/null || ec=$?; record ruff $ec; fi
-            if command -v bandit >/dev/null; then ec=0; bandit -r . -f json -o reports/bandit.json -ll || ec=$?; record bandit $ec; fi
+          read_changed() {
+            if [ "$FILE_MODE" = "diff" ]; then
+              cat reports/changed-files.nul
+            fi
+          }
+
+          # Python: ruff (bandit ruleset S) + bandit (no -ll so LOW/MEDIUM/HIGH are all emitted)
+          if [ "$FILE_MODE" = "diff" ]; then
+            mapfile -d '' py_files < <(python3 -c '
+          import pathlib, sys
+          raw = pathlib.Path("reports/changed-files.nul").read_bytes()
+          files = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p and p.decode("utf-8", "surrogateescape").endswith(".py")]
+          sys.stdout.buffer.write(b"\0".join(p.encode("utf-8", "surrogateescape") for p in files))
+          ')
+            if [ "${#py_files[@]}" -eq 0 ]; then
+              record ruff skipped:no-targets
+              record bandit skipped:no-targets
+            else
+              if command -v ruff >/dev/null; then
+                ec=0; ruff check --select S --output-format json -- "${py_files[@]}" > reports/ruff.json 2>/dev/null || ec=$?
+                record ruff "$ec"
+              else
+                record ruff skipped:no-binary
+              fi
+              if command -v bandit >/dev/null; then
+                ec=0; bandit -f json -o reports/bandit.json -- "${py_files[@]}" || ec=$?
+                record bandit "$ec"
+              else
+                record bandit skipped:no-binary
+              fi
+            fi
+          else
+            if [ -n "$(git ls-files '*.py')" ] || [ -f pyproject.toml ] || [ -f requirements.txt ]; then
+              if command -v ruff >/dev/null; then
+                ec=0; ruff check --select S --output-format json . > reports/ruff.json 2>/dev/null || ec=$?
+                record ruff "$ec"
+              else
+                record ruff skipped:no-binary
+              fi
+              if command -v bandit >/dev/null; then
+                ec=0; bandit -r . -f json -o reports/bandit.json || ec=$?
+                record bandit "$ec"
+              else
+                record bandit skipped:no-binary
+              fi
+            else
+              record ruff skipped:no-targets
+              record bandit skipped:no-targets
+            fi
           fi
-          # Go: gosec + govulncheck in every module dir (root or nested)
-          o_gosec=0; o_govuln=0; found_go=0
-          for mod in $(git ls-files -- 'go.mod' '*/go.mod' 2>/dev/null | sort -u); do
-            found_go=1; d=$(dirname "$mod")
-            if command -v gosec >/dev/null; then (cd "$d" && gosec -fmt json -out "$GITHUB_WORKSPACE/reports/gosec.json" ./...) || o_gosec=1; fi
-            if command -v govulncheck >/dev/null; then (cd "$d" && govulncheck ./...) || o_govuln=1; fi
-          done
-          if [ "$found_go" = 1 ]; then record gosec $o_gosec; record govulncheck $o_govuln; fi
-          # Rust: cargo-audit (offline baked DB) + cargo-deny when deny.toml exists, per Cargo.lock dir
-          o_audit=0; o_deny=0; found_rust=0
-          for lock in $(git ls-files -- 'Cargo.lock' '*/Cargo.lock' 2>/dev/null | sort -u); do
-            found_rust=1; d=$(dirname "$lock")
-            if command -v cargo-audit >/dev/null; then
-              ec=0; cargo-audit audit --db "${RUSTSEC_DB_DIR:-/opt/security-dbs/rustsec-advisory-db}" --no-fetch \
-                --file "$lock" --json > reports/cargo-audit.json || ec=$?
-              [ "$ec" != 0 ] && o_audit=1
-            fi
-            if [ -f "$d/deny.toml" ] && command -v cargo-deny >/dev/null; then
-              (cd "$d" && cargo-deny check advisories bans sources licenses) || o_deny=1
-            fi
-          done
-          if [ "$found_rust" = 1 ]; then record cargo-audit $o_audit; record cargo-deny $o_deny; fi
-          # Node: lockfile-lint (integrity/hosts) + npm audit in full profile, per package-lock.json dir
-          o_lint=0; o_npm=0; found_node=0; found_npm=0
-          for lock in $(git ls-files -- 'package-lock.json' '*/package-lock.json' 2>/dev/null | sort -u); do
-            found_node=1; d=$(dirname "$lock")
-            if command -v lockfile-lint >/dev/null; then
-              lockfile-lint --path "$lock" --type npm --allowed-hosts npm --validate-https --validate-integrity >> reports/lockfile-lint.txt 2>&1 || o_lint=1
-            fi
-            if [ "${{ inputs.profile }}" = "full" ] && [ -f "$d/package.json" ]; then
-              found_npm=1
-              (cd "$d" && npm audit --audit-level=high --json > "$GITHUB_WORKSPACE/reports/npm-audit.json") || true
-              ec=0; python3 -c "import json,sys; d=json.load(open('reports/npm-audit.json')); sys.exit(1 if d.get('metadata',{}).get('vulnerabilities',{}).get('high',0)+d.get('metadata',{}).get('vulnerabilities',{}).get('critical',0)>0 else 0)" || ec=$?
-              [ "$ec" != 0 ] && o_npm=1
-            fi
-          done
-          if [ "$found_node" = 1 ]; then record lockfile-lint $o_lint; fi
-          if [ "$found_npm" = 1 ]; then record npm-audit $o_npm; fi
+
+          # Go: gosec + govulncheck (indexed per module dir, no overwrite)
+          python3 - "$FILE_MODE" <<'PYEOF'
+          import json, os, pathlib, subprocess, sys
+          file_mode = sys.argv[1]
+          reports = pathlib.Path("reports")
+          def record(tool, state):
+              with open(reports / "outcomes.txt", "a", encoding="utf-8") as f:
+                  f.write(f"{tool}={state}\n")
+          def which(name):
+              return subprocess.run(["which", name], capture_output=True).returncode == 0
+          def find_enclosing(path, marker):
+              cur = os.path.dirname(path)
+              while True:
+                  cand = os.path.join(cur, marker) if cur else marker
+                  if os.path.isfile(cand):
+                      return cur or "."
+                  if not cur:
+                      return None
+                  cur = os.path.dirname(cur)
+
+          all_mods = subprocess.run(
+              ["git", "ls-files", "-z", "--", "go.mod", "*/go.mod"], capture_output=True
+          ).stdout.decode("utf-8", "surrogateescape").split("\0")
+          all_mods = sorted({os.path.dirname(m) or "." for m in all_mods if m})
+
+          if file_mode == "diff":
+              raw = (reports / "changed-files.nul").read_bytes()
+              changed = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+              go_changed = [p for p in changed if p.endswith(".go") or os.path.basename(p) in ("go.mod", "go.sum")]
+              targets = {}
+              for f in go_changed:
+                  mod = find_enclosing(f, "go.mod")
+                  if not mod:
+                      continue
+                  ent = targets.setdefault(mod, {"full": False, "pkgs": set()})
+                  if os.path.basename(f) in ("go.mod", "go.sum"):
+                      ent["full"] = True
+                  else:
+                      rel_pkg = os.path.relpath(os.path.dirname(f) or ".", mod)
+                      ent["pkgs"].add("./" if rel_pkg == "." else f"./{rel_pkg}")
+              mod_list = [(m, ["./..."] if targets[m]["full"] else sorted(targets[m]["pkgs"])) for m in sorted(targets)]
+          else:
+              mod_list = [(m, ["./..."]) for m in all_mods]
+
+          if not mod_list:
+              record("gosec", "skipped:no-targets")
+              record("govulncheck", "skipped:no-targets")
+              sys.exit(0)
+
+          meta = {}
+          ws = os.getcwd()
+          has_gosec = which("gosec")
+          has_govuln = which("govulncheck")
+          o_gosec = 0
+          o_govuln = 0
+          for idx, (mod_dir, pkgs) in enumerate(mod_list):
+              meta[str(idx)] = mod_dir
+              if has_gosec:
+                  out_path = os.path.join(ws, "reports", f"gosec-{idx}.json")
+                  r = subprocess.run(["gosec", "-fmt", "json", "-out", out_path, *pkgs], cwd=mod_dir)
+                  if r.returncode != 0:
+                      o_gosec = r.returncode
+              if has_govuln:
+                  out_path = os.path.join(ws, "reports", f"govulncheck-{idx}.jsonl")
+                  with open(out_path, "w", encoding="utf-8") as fh:
+                      r = subprocess.run(["govulncheck", "-json", "./..."], cwd=mod_dir, stdout=fh)
+                  if r.returncode != 0:
+                      o_govuln = r.returncode
+          (reports / "gosec-meta.json").write_text(json.dumps(meta), encoding="utf-8")
+          (reports / "govulncheck-meta.json").write_text(json.dumps(meta), encoding="utf-8")
+          record("gosec", o_gosec if has_gosec else "skipped:no-binary")
+          record("govulncheck", o_govuln if has_govuln else "skipped:no-binary")
+          PYEOF
+
+          # Rust: cargo-audit (offline baked DB) + cargo-deny (indexed per Cargo.lock, no overwrite)
+          python3 - "$FILE_MODE" "${RUSTSEC_DB_DIR:-/opt/security-dbs/rustsec-advisory-db}" <<'PYEOF'
+          import json, os, pathlib, subprocess, sys
+          file_mode = sys.argv[1]
+          rustsec_db = sys.argv[2]
+          reports = pathlib.Path("reports")
+          def record(tool, state):
+              with open(reports / "outcomes.txt", "a", encoding="utf-8") as f:
+                  f.write(f"{tool}={state}\n")
+          def which(name):
+              return subprocess.run(["which", name], capture_output=True).returncode == 0
+          def find_enclosing(path, marker):
+              cur = os.path.dirname(path)
+              while True:
+                  cand = os.path.join(cur, marker) if cur else marker
+                  if os.path.isfile(cand):
+                      return cand
+                  if not cur:
+                      return None
+                  cur = os.path.dirname(cur)
+
+          all_locks = subprocess.run(
+              ["git", "ls-files", "-z", "--", "Cargo.lock", "*/Cargo.lock"], capture_output=True
+          ).stdout.decode("utf-8", "surrogateescape").split("\0")
+          all_locks = sorted({l for l in all_locks if l})
+
+          if file_mode == "diff":
+              raw = (reports / "changed-files.nul").read_bytes()
+              changed = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+              audit_locks = set()
+              deny_locks = set()
+              for f in changed:
+                  base = os.path.basename(f)
+                  if base == "Cargo.lock":
+                      audit_locks.add(f)
+                      deny_locks.add(f)
+                  elif base == "Cargo.toml":
+                      lk = find_enclosing(f, "Cargo.lock")
+                      if lk:
+                          audit_locks.add(lk)
+                          deny_locks.add(lk)
+                  elif base == "deny.toml":
+                      lk = find_enclosing(f, "Cargo.lock")
+                      if lk:
+                          deny_locks.add(lk)
+              lock_list = sorted(audit_locks | deny_locks)
+              deny_list = sorted(l for l in deny_locks if os.path.isfile(os.path.join(os.path.dirname(l) or ".", "deny.toml")))
+          else:
+              lock_list = all_locks
+              deny_list = sorted(l for l in all_locks if os.path.isfile(os.path.join(os.path.dirname(l) or ".", "deny.toml")))
+
+          ws = os.getcwd()
+          has_audit = which("cargo-audit")
+          has_deny = which("cargo-deny")
+
+          if not lock_list:
+              record("cargo-audit", "skipped:no-targets")
+          elif not has_audit:
+              record("cargo-audit", "skipped:no-binary")
+          else:
+              o_audit = 0
+              audit_meta = {}
+              for idx, lk in enumerate(lock_list):
+                  audit_meta[str(idx)] = lk
+                  out_path = os.path.join(ws, "reports", f"cargo-audit-{idx}.json")
+                  with open(out_path, "w", encoding="utf-8") as fh:
+                      r = subprocess.run(
+                          ["cargo-audit", "audit", "--db", rustsec_db, "--no-fetch", "--file", lk, "--json"],
+                          stdout=fh,
+                      )
+                  if r.returncode != 0:
+                      o_audit = r.returncode
+              (reports / "cargo-audit-meta.json").write_text(json.dumps(audit_meta), encoding="utf-8")
+              record("cargo-audit", o_audit)
+
+          if not deny_list:
+              record("cargo-deny", "skipped:no-targets")
+          elif not has_deny:
+              record("cargo-deny", "skipped:no-binary")
+          else:
+              o_deny = 0
+              deny_meta = {}
+              for idx, lk in enumerate(deny_list):
+                  d = os.path.dirname(lk) or "."
+                  deny_meta[str(idx)] = d
+                  out_path = os.path.join(ws, "reports", f"cargo-deny-{idx}.jsonl")
+                  with open(out_path, "w", encoding="utf-8") as fh:
+                      r = subprocess.run(
+                          ["cargo-deny", "--format", "json", "check", "advisories", "bans", "sources", "licenses"],
+                          cwd=d, stdout=fh, stderr=subprocess.STDOUT,
+                      )
+                  if r.returncode != 0:
+                      o_deny = r.returncode
+              (reports / "cargo-deny-meta.json").write_text(json.dumps(deny_meta), encoding="utf-8")
+              record("cargo-deny", o_deny)
+          PYEOF
+
+          # Node: lockfile-lint + npm audit (indexed per package-lock.json, no --audit-level filter)
+          python3 - "$FILE_MODE" "$PROFILE" <<'PYEOF'
+          import json, os, pathlib, subprocess, sys
+          file_mode = sys.argv[1]
+          profile = sys.argv[2]
+          reports = pathlib.Path("reports")
+          def record(tool, state):
+              with open(reports / "outcomes.txt", "a", encoding="utf-8") as f:
+                  f.write(f"{tool}={state}\n")
+          def which(name):
+              return subprocess.run(["which", name], capture_output=True).returncode == 0
+
+          all_locks = subprocess.run(
+              ["git", "ls-files", "-z", "--", "package-lock.json", "*/package-lock.json"], capture_output=True
+          ).stdout.decode("utf-8", "surrogateescape").split("\0")
+          all_locks = sorted({l for l in all_locks if l})
+
+          if file_mode == "diff":
+              raw = (reports / "changed-files.nul").read_bytes()
+              changed = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+              lint_locks = sorted({f for f in changed if os.path.basename(f) == "package-lock.json"})
+              npm_dirs = set()
+              for f in changed:
+                  base = os.path.basename(f)
+                  if base in ("package-lock.json", "package.json"):
+                      d = os.path.dirname(f) or "."
+                      if os.path.isfile(os.path.join(d, "package-lock.json")) and os.path.isfile(os.path.join(d, "package.json")):
+                          npm_dirs.add(d)
+              npm_dirs = sorted(npm_dirs)
+          else:
+              lint_locks = all_locks
+              npm_dirs = sorted({
+                  os.path.dirname(l) or "." for l in all_locks
+                  if os.path.isfile(os.path.join(os.path.dirname(l) or ".", "package.json"))
+              })
+
+          # lockfile-lint
+          if not lint_locks:
+              record("lockfile-lint", "skipped:no-targets")
+          elif not which("lockfile-lint"):
+              record("lockfile-lint", "skipped:no-binary")
+          else:
+              o_lint = 0
+              out_lines = []
+              for lk in lint_locks:
+                  r = subprocess.run(
+                      ["lockfile-lint", "--path", lk, "--type", "npm", "--allowed-hosts", "npm",
+                       "--validate-https", "--validate-integrity"],
+                      capture_output=True, text=True,
+                  )
+                  combined = (r.stdout or "") + (r.stderr or "")
+                  if r.returncode != 0:
+                      o_lint = r.returncode
+                      out_lines.append(f"=== {lk} ===")
+                  out_lines.append(combined.rstrip())
+              (reports / "lockfile-lint.txt").write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+              record("lockfile-lint", o_lint)
+
+          # npm-audit (full profile only)
+          if profile != "full":
+              record("npm-audit", "skipped:profile")
+          elif not npm_dirs:
+              record("npm-audit", "skipped:no-targets")
+          elif not which("npm"):
+              record("npm-audit", "skipped:no-binary")
+          else:
+              ws = os.getcwd()
+              o_npm = 0
+              npm_meta = {}
+              for idx, d in enumerate(npm_dirs):
+                  npm_meta[str(idx)] = d
+                  out_path = os.path.join(ws, "reports", f"npm-audit-{idx}.json")
+                  with open(out_path, "w", encoding="utf-8") as fh:
+                      r = subprocess.run(["npm", "audit", "--json"], cwd=d, stdout=fh)
+                  if r.returncode != 0:
+                      o_npm = r.returncode
+              (reports / "npm-audit-meta.json").write_text(json.dumps(npm_meta), encoding="utf-8")
+              record("npm-audit", o_npm)
+          PYEOF
 
       - name: Malware tripwire (clamscan)
         id: clamav
-        if: inputs.profile == 'full'
+        env:
+          PROFILE: ${{ inputs.profile }}
+          FILE_MODE: ${{ steps.scope.outputs.file_mode }}
         run: |
           mkdir -p reports
-          if ! command -v clamscan >/dev/null; then echo "clamav=skipped" >> reports/outcomes.txt; exit 0; fi
-          clamscan --database="${CLAMAV_DB_DIR:-/opt/security-dbs/clamav}" \
-            --recursive --infected --exclude-dir='^\.git' . | tee reports/clamscan.txt || true
-          # Clean only when clamscan itself reported zero infected files;
-          # record the outcome instead of failing the step (no annotation).
-          ec=0; grep -q "Infected files: 0" reports/clamscan.txt || ec=1
-          echo "clamav=$ec" >> reports/outcomes.txt
+          if [ "$PROFILE" != "full" ]; then echo "clamav=skipped:profile" >> reports/outcomes.txt; exit 0; fi
+          if ! command -v clamscan >/dev/null; then echo "clamav=skipped:no-binary" >> reports/outcomes.txt; exit 0; fi
+          if [ "$FILE_MODE" = "diff" ]; then
+            python3 - <<'PYEOF'
+          import pathlib
+          raw = pathlib.Path("reports/changed-files.nul").read_bytes()
+          files = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+          files = [p for p in files if not p.startswith(".git/")]
+          pathlib.Path("reports/clamscan-targets.txt").write_text(
+              "\n".join(files) + ("\n" if files else ""), encoding="utf-8"
+          )
+          PYEOF
+            if [ ! -s reports/clamscan-targets.txt ]; then
+              echo "clamav=skipped:no-targets" >> reports/outcomes.txt
+              exit 0
+            fi
+            ec=0
+            clamscan --database="${CLAMAV_DB_DIR:-/opt/security-dbs/clamav}" \
+              --infected --file-list=reports/clamscan-targets.txt | tee reports/clamscan.txt || ec=$?
+            echo "clamav=$ec" >> reports/outcomes.txt
+          else
+            ec=0
+            clamscan --database="${CLAMAV_DB_DIR:-/opt/security-dbs/clamav}" \
+              --recursive --infected --exclude-dir='^\.git' . | tee reports/clamscan.txt || ec=$?
+            echo "clamav=$ec" >> reports/outcomes.txt
+          fi
 
-      - name: Summary & artifacts
+      - name: Summary & gate
         if: always()
         env:
           FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+          FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}
+          FAIL_ON_UNRATED: ${{ inputs.fail-on-unrated }}
           SUMMARY_PROFILE: ${{ inputs.profile }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-          HEAD_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ steps.scope.outputs.link_sha }}
+          DB_UPDATED_AT_PATH: /opt/security-dbs/UPDATED_AT
         run: |
-          python3 - reports <<'PYEOF' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          mkdir -p reports
+          python3 - reports <<'PYEOF' >> "$GITHUB_STEP_SUMMARY"
           import collections, json, os, pathlib, re, sys, urllib.parse
 
           R = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "reports")
-          PROFILE = os.environ.get("SUMMARY_PROFILE", "")
+          PROFILE = os.environ.get("SUMMARY_PROFILE", "").strip()
           REPO_URL = os.environ.get("REPO_URL", "").rstrip("/")
-          HEAD_SHA = os.environ.get("HEAD_SHA", "")
-          MAX_PER = 50
-          MAX_LINE = 220
+          HEAD_SHA = os.environ.get("HEAD_SHA", "").strip()
+          FAIL_ON_FINDINGS = os.environ.get("FAIL_ON_FINDINGS", "true").strip().lower() != "false"
+          FAIL_ON_SEVERITY = (os.environ.get("FAIL_ON_SEVERITY", "high") or "high").strip().lower()
+          FAIL_ON_UNRATED = (os.environ.get("FAIL_ON_UNRATED", "default") or "default").strip().lower()
+          DB_UPDATED_AT_PATH = os.environ.get("DB_UPDATED_AT_PATH", "/opt/security-dbs/UPDATED_AT")
 
-          def load(name):
+          MAX_PER = 50
+          MAX_BYTES = 900_000
+
+          # ---- Canonical severity scale (D6: UNRATED uses white square, INFO uses white circle) ----
+          RANK = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1, "UNRATED": 0}
+          EMOJI = {"CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡", "LOW": "🔵", "INFO": "⚪", "UNRATED": "⬜"}
+          THRESHOLD_MAP = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1, "all": 1, "none": 99}
+          THRESHOLD_RANK = THRESHOLD_MAP.get(FAIL_ON_SEVERITY, 4)
+
+          ALL_TOOLS = [
+              "gitleaks", "zizmor", "opengrep", "trivy", "osv", "bandit", "ruff",
+              "gosec", "govulncheck", "cargo-audit", "cargo-deny", "lockfile-lint",
+              "npm-audit", "clamav",
+          ]
+          DEFAULT_UNRATED = {"gitleaks", "govulncheck", "lockfile-lint", "cargo-deny"}
+
+          def resolve_unrated_set(raw, sev_level):
+              val = (raw or "").strip().lower()
+              if val in ("", "default"):
+                  return set() if sev_level == "none" else set(DEFAULT_UNRATED)
+              if val == "none":
+                  return set()
+              if val == "all":
+                  return set(ALL_TOOLS)
+              tokens = [t.strip() for t in val.split(",") if t.strip()]
+              has_delta = any(t == "default" or t.startswith("+") or t.startswith("-") for t in tokens)
+              result = set(DEFAULT_UNRATED) if has_delta else set()
+              for t in tokens:
+                  if t == "default":
+                      continue
+                  if t.startswith("+"):
+                      if t[1:] in ALL_TOOLS:
+                          result.add(t[1:])
+                  elif t.startswith("-"):
+                      result.discard(t[1:])
+                  elif t in ALL_TOOLS:
+                      result.add(t)
+              return result
+
+          UNRATED_SET = resolve_unrated_set(FAIL_ON_UNRATED, FAIL_ON_SEVERITY)
+          GATING_ENABLED = FAIL_ON_FINDINGS
+
+          # ---- Pure stdlib CVSS calculators (FIRST.org v3.1/v3.0 & v2.0) ----
+          def roundup_cvss3(val):
+              i = round(val * 100000)
+              return (i / 100000.0) if (i % 10000) == 0 else ((i // 10000) + 1) / 10.0
+
+          def cvss3_band(score):
+              if score >= 9.0:
+                  return "CRITICAL"
+              if score >= 7.0:
+                  return "HIGH"
+              if score >= 4.0:
+                  return "MEDIUM"
+              if score >= 0.1:
+                  return "LOW"
+              return "INFO"
+
+          def cvss2_band(score):
+              if score >= 7.0:
+                  return "HIGH"
+              if score >= 4.0:
+                  return "MEDIUM"
+              if score >= 0.1:
+                  return "LOW"
+              return "INFO"
+
+          def calc_cvss3(vec):
+              if not vec or not isinstance(vec, str):
+                  return None
+              s = vec.strip()
+              if not (s.startswith("CVSS:3.1/") or s.startswith("CVSS:3.0/")):
+                  return None
+              m = {}
+              for part in s.split("/")[1:]:
+                  if ":" in part:
+                      k, v = part.split(":", 1)
+                      m[k] = v
               try:
-                  return json.load(open(R / name))
+                  scope = m["S"]
+                  av = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}[m["AV"]]
+                  ac = {"L": 0.77, "H": 0.44}[m["AC"]]
+                  pr_tbl = ({"N": 0.85, "L": 0.62, "H": 0.27} if scope == "U"
+                            else {"N": 0.85, "L": 0.68, "H": 0.50})
+                  pr = pr_tbl[m["PR"]]
+                  ui = {"N": 0.85, "R": 0.62}[m["UI"]]
+                  cia = {"H": 0.56, "L": 0.22, "N": 0.0}
+                  c, i, a = cia[m["C"]], cia[m["I"]], cia[m["A"]]
+              except KeyError:
+                  return None
+              iss = 1.0 - (1.0 - c) * (1.0 - i) * (1.0 - a)
+              if scope == "U":
+                  impact = 6.42 * iss
+              else:
+                  impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
+              if impact <= 0.0:
+                  return 0.0
+              expl = 8.22 * av * ac * pr * ui
+              if scope == "U":
+                  return roundup_cvss3(min(impact + expl, 10.0))
+              return roundup_cvss3(min(1.08 * (impact + expl), 10.0))
+
+          def calc_cvss2(vec):
+              if not vec or not isinstance(vec, str):
+                  return None
+              s = vec.strip().strip("()")
+              m = {}
+              for part in s.split("/"):
+                  if ":" in part:
+                      k, v = part.split(":", 1)
+                      m[k] = v
+              try:
+                  av = {"L": 0.395, "A": 0.646, "N": 1.0}[m["AV"]]
+                  ac = {"H": 0.35, "M": 0.61, "L": 0.71}[m["AC"]]
+                  au = {"M": 0.45, "S": 0.56, "N": 0.704}[m["Au"]]
+                  cia = {"N": 0.0, "P": 0.275, "C": 0.660}
+                  c, i, a = cia[m["C"]], cia[m["I"]], cia[m["A"]]
+              except KeyError:
+                  return None
+              impact = 10.41 * (1.0 - (1.0 - c) * (1.0 - i) * (1.0 - a))
+              expl = 20.0 * av * ac * au
+              f_imp = 0.0 if impact == 0.0 else 1.176
+              raw = ((0.6 * impact) + (0.4 * expl) - 1.5) * f_imp
+              return round(max(0.0, raw), 1)
+
+          def norm_label(raw):
+              s = str(raw or "").strip().upper()
+              if s == "CRITICAL":
+                  return "CRITICAL"
+              if s in ("HIGH", "ERROR"):
+                  return "HIGH"
+              if s in ("MEDIUM", "MODERATE", "WARNING"):
+                  return "MEDIUM"
+              if s == "LOW":
+                  return "LOW"
+              if s in ("INFO", "INFORMATIONAL", "INVENTORY", "EXPERIMENT"):
+                  return "INFO"
+              return "UNRATED"
+
+          # ---- IO helpers ----
+          def load_json(path):
+              p = R / path if not isinstance(path, pathlib.Path) else path
+              try:
+                  return json.loads(p.read_text(encoding="utf-8", errors="replace"))
               except Exception:
                   return None
 
-          def text(name):
+          def load_text(name):
               try:
-                  return (R / name).read_text(errors="replace")
+                  return (R / name).read_text(encoding="utf-8", errors="replace")
               except Exception:
                   return ""
 
-          # ---- outcomes (scanner=<exit code|skipped>) recorded by the scanner steps ----
-          outcomes = {}
-          try:
-              for ln in (R / "outcomes.txt").read_text().splitlines():
-                  if "=" in ln:
-                      k, v = ln.split("=", 1)
-                      outcomes[k.strip()] = v.strip()
-          except Exception:
-              pass
-
-          def status(*keys):
-              vals = [outcomes.get(k) for k in keys]
-              if any(v not in (None, "0", "skipped") for v in vals):
-                  return "failure"
-              if any(v == "0" for v in vals):
-                  return "success"
-              return "skipped"
-
-          ICON = {"success": "✅ success", "failure": "❌ failure", "skipped": "⏭️ skipped"}
-
-          SEV_EMOJI = {"CRITICAL": "🔴", "HIGH": "🟠", "ERROR": "🟠", "MEDIUM": "🟡", "MODERATE": "🟡",
-                     "WARNING": "🟡", "LOW": "🔵", "INFO": "⚪"}
-          def sev_emoji(sev):
-              return SEV_EMOJI.get(str(sev or "").upper(), "")
-
-          def severities(kind, d):
-              sev = []
-              if d is None:
-                  return []
-              if kind == "trivy" and isinstance(d, dict):
-                  for r in d.get("Results") or []:
-                      sev += [v.get("Severity") for v in r.get("Vulnerabilities") or []]
-                      sev += [v.get("Severity") for v in r.get("Misconfigurations") or []]
-              elif kind == "opengrep" and isinstance(d, dict):
-                  sev = [(x.get("extra") or {}).get("severity") for x in d.get("results") or []]
-              elif kind == "bandit" and isinstance(d, dict):
-                  sev = [x.get("issue_severity") for x in d.get("results") or []]
-              elif kind == "gosec" and isinstance(d, dict):
-                  sev = [x.get("severity") for x in d.get("Issues") or []]
-              elif kind == "zizmor" and isinstance(d, list):
-                  sev = [(x.get("determinations") or {}).get("severity") for x in d if isinstance(x, dict)]
-              elif kind == "npm" and isinstance(d, dict):
-                  v = d.get("metadata", {}).get("vulnerabilities", {})
-                  sev = ["HIGH"] * int(v.get("high", 0)) + ["CRITICAL"] * int(v.get("critical", 0))
-              sev = [str(x).upper() for x in sev if x]
-              order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "MODERATE": 2, "LOW": 3, "ERROR": 0, "WARNING": 1, "INFO": 2}
-              c = collections.Counter(sev)
-              return [f"{sev_emoji(k)} {n} {k}" if sev_emoji(k) else f"{n} {k}" for k, n in sorted(c.items(), key=lambda kv: (order.get(kv[0], 9), kv[0]))]
-
-          def count(kind, name):
-              """Return int count, or None when no report exists."""
-              if kind == "npm":
-                  d = load(name)
-                  if not isinstance(d, dict):
-                      return None
-                  v = d.get("metadata", {}).get("vulnerabilities", {})
-                  return int(v.get("high", 0)) + int(v.get("critical", 0))
-              if kind == "clamav":
-                  t = text(name)
-                  return t.count("FOUND") if t else None
-              d = load(name)
-              if d is None:
+          def load_jsonl(path):
+              p = R / path if not isinstance(path, pathlib.Path) else path
+              items = []
+              try:
+                  for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                      ln = ln.strip()
+                      if not ln:
+                          continue
+                      try:
+                          obj = json.loads(ln)
+                          if isinstance(obj, dict):
+                              items.append(obj)
+                      except Exception:
+                          return None
+                  return items
+              except Exception:
                   return None
-              if isinstance(d, list):
-                  return len(d)
-              if isinstance(d, dict):
-                  if kind == "trivy" and isinstance(d.get("Results"), list):
-                      return sum(len(x.get("Vulnerabilities") or []) + len(x.get("Misconfigurations") or [])
-                                 for x in d["Results"] if isinstance(x, dict))
-                  if kind == "osv" and isinstance(d.get("results"), list) and d["results"] and "packages" in d["results"][0]:
-                      return sum(len(pk.get("vulnerabilities") or [])
-                                 for r in d["results"] for pk in (r.get("packages") or []))
-                  if kind == "cargo":
-                      lst = ((d.get("vulnerabilities") or {}).get("list")) or []
-                      return len(lst)
-                  for k in ("results", "Results", "findings", "Issues", "violations"):
-                      v = d.get(k)
-                      if isinstance(v, (list, dict)):
-                          return len(v)
-              return None
 
-          ROWS = [
-              ("Secrets (gitleaks)", "gitleaks", "gitleaks.json", "gitleaks", ["gitleaks"]),
-              ("Workflow hardening (zizmor)", "zizmor", "zizmor.json", "zizmor", ["zizmor"]),
-              ("SAST (opengrep)", "opengrep", "opengrep.json", "opengrep", ["opengrep"]),
-              ("Dependencies, IaC & secrets (trivy)", "trivy", "trivy.json", "trivy", ["trivy"]),
-              ("Dependency CVEs (osv-scanner)", "osv", "osv.json", "osv", ["osv"]),
-              ("Bandit (python)", "bandit", "bandit.json", "bandit", ["bandit"]),
-              ("Ruff S-rules (python)", "ruff", "ruff.json", "ruff", ["ruff"]),
-              ("gosec/govulncheck (go)", "gosec", "gosec.json", "gosec", ["gosec", "govulncheck"]),
-              ("cargo-audit/cargo-deny (rust)", "cargo", "cargo-audit.json", "cargo", ["cargo-audit", "cargo-deny"]),
-              ("lockfile-lint/npm (node)", "npm", "npm-audit.json", "npm", ["lockfile-lint", "npm-audit"]),
-              ("Malware (clamscan)", "clamav", "clamscan.txt", "clamav", ["clamav"]),
-          ]
+          def indexed_files(prefix, suffix):
+              found = []
+              for p in sorted(R.glob(f"{prefix}-*{suffix}")):
+                  stem = p.name[len(prefix) + 1 : -len(suffix)]
+                  if stem.isdigit():
+                      found.append((stem, p))
+              if not found and (R / f"{prefix}{suffix}").is_file():
+                  found.append(("0", R / f"{prefix}{suffix}"))
+              return found
 
-          table = []
-          total = 0
-          affected = 0
-          any_failure = False
-          any_success = False
-          for label, kind, fname, sevkind, keys in ROWS:
-              st = status(*keys)
-              any_failure = any_failure or st == "failure"
-              any_success = any_success or st == "success"
-              n = count(kind, fname)
-              if n is None:
-                  cell = "n/a"
-              else:
-                  total += n
-                  if n > 0:
-                      affected += 1
-                  parts = severities(sevkind, load(fname)) if kind not in ("clamav", "cargo", "osv", "ruff", "gitleaks") else []
-                  cell = f"{n} ({', '.join(parts)})" if parts else str(n)
-              table.append(f"| {label} | {ICON[st]} | {cell} |")
-
-          artifact = f"security-reports-{PROFILE}" if PROFILE else "security-reports-*"
-          if total == 0 and affected == 0:
-              if any_failure:
-                  verdict = "⚠️ **Scanners reported issues** — see table below; full reports in the artifact."
-              elif any_success:
-                  verdict = "✅ **No findings** — every scanner that ran came back clean."
-              else:
-                  verdict = "⚠️ **No scanners ran** — check the runner image has the security tools baked in."
-          else:
-              verdict = (f"⚠️ **{total} finding{'s' if total != 1 else ''} across {affected} scanner"
-                         f"{'s' if affected != 1 else ''}** — details below; full JSON/HTML reports in the "
-                         f"`{artifact}` artifact.")
-
-          out = verdict + "\n\n"
-          out += "| Scanner | Status | Findings |\n|---|---|---|\n" + "\n".join(table) + "\n"
-
-          # ---- findings detail, as one table per scanner ----
-          def clean(s, n=140):
+          def clean(s, n=160):
               s = re.sub(r"\s+", " ", str(s or "")).replace("|", "\\|")
               if len(s) > n:
                   s = s[:n].rsplit(" ", 1)[0]
               return s
 
           def rel(path):
+              if not path:
+                  return ""
               try:
                   return str(pathlib.Path(path).resolve().relative_to(pathlib.Path.cwd()))
               except Exception:
                   return str(path)
 
+          def join_mod(mod_dir, fp):
+              if not fp:
+                  return ""
+              if mod_dir in ("", "."):
+                  return rel(fp)
+              if os.path.isabs(fp):
+                  return rel(fp)
+              return os.path.normpath(os.path.join(mod_dir, fp))
+
           def loc_cell(loc):
-              """Location cell, linked to the exact line when we know repo+sha."""
               loc = str(loc or "")
               if not loc or loc.startswith("/") or loc.startswith("../"):
                   return f"`{loc}`" if loc else "—"
@@ -367,168 +1176,649 @@ jobs:
                   return f"[`{loc}`]({REPO_URL}/blob/{HEAD_SHA}/{urllib.parse.quote(loc)})"
               return f"`{loc}`"
 
-          SEV_RANK = {"CRITICAL": 0, "HIGH": 1, "ERROR": 1, "MEDIUM": 2, "MODERATE": 2, "WARNING": 2, "LOW": 3, "INFO": 3}
-          def sev_rank(sev):
-              return SEV_RANK.get(str(sev or "").upper(), 4)
+          def is_gated(tool, sev):
+              if not GATING_ENABLED:
+                  return False
+              if sev != "UNRATED":
+                  return RANK.get(sev, 0) >= THRESHOLD_RANK
+              return tool in UNRATED_SET
 
+          def mk(tool, rid, sev, loc, msg, score=None, source=""):
+              sev = sev if sev in RANK else "UNRATED"
+              return {
+                  "tool": tool,
+                  "id": rid or "?",
+                  "sev": sev,
+                  "score": score,
+                  "source": source,
+                  "loc": loc or "",
+                  "msg": msg or "",
+                  "gated": is_gated(tool, sev),
+              }
+
+          # ---- OSV waterfall: CVSS_V3 -> group.max_severity -> CVSS_V2 -> database_specific.severity ----
+          def osv_vuln_sev(vuln):
+              """Return (sev, score, source) for a single OSV vulnerability object."""
+              v3_best = None
+              v2_best = None
+              has_v4 = False
+              for s in vuln.get("severity") or []:
+                  if not isinstance(s, dict):
+                      continue
+                  stype = str(s.get("type") or "").upper()
+                  svec = s.get("score") or ""
+                  if stype == "CVSS_V3":
+                      sc = calc_cvss3(svec)
+                      if sc is not None and (v3_best is None or sc > v3_best):
+                          v3_best = sc
+                  elif stype == "CVSS_V2":
+                      sc = calc_cvss2(svec)
+                      if sc is not None and (v2_best is None or sc > v2_best):
+                          v2_best = sc
+                  elif stype == "CVSS_V4":
+                      has_v4 = True
+              if v3_best is not None:
+                  return (cvss3_band(v3_best), v3_best, "cvss3")
+              # database_specific / ecosystem_specific fallback (tier 4, returned only if caller has no max_severity)
+              labels = []
+              ds = vuln.get("database_specific") or {}
+              if isinstance(ds, dict) and ds.get("severity"):
+                  labels.append(norm_label(ds.get("severity")))
+              for aff in vuln.get("affected") or []:
+                  if not isinstance(aff, dict):
+                      continue
+                  for k in ("database_specific", "ecosystem_specific"):
+                      sub = aff.get(k) or {}
+                      if isinstance(sub, dict) and sub.get("severity"):
+                          labels.append(norm_label(sub.get("severity")))
+              best_label = max((l for l in labels if l != "UNRATED"), key=lambda l: RANK[l], default="UNRATED")
+              return ("_PENDING_", (v2_best, best_label, has_v4), "")
+
+          def osv_group_sev(vulns, max_severity_str):
+              """Apply OSV 4-tier waterfall across all advisories in an alias group."""
+              v3_scores = []
+              v2_scores = []
+              db_labels = []
+              has_v4 = False
+              for v in vulns:
+                  sev, extra, src = osv_vuln_sev(v)
+                  if src == "cvss3":
+                      v3_scores.append(extra)
+                  else:
+                      v2_sc, lbl, v4 = extra
+                      if v2_sc is not None:
+                          v2_scores.append(v2_sc)
+                      if lbl and lbl != "UNRATED":
+                          db_labels.append(lbl)
+                      if v4:
+                          has_v4 = True
+              if v3_scores:
+                  best = max(v3_scores)
+                  return (cvss3_band(best), best, "cvss3")
+              if max_severity_str not in (None, ""):
+                  try:
+                      ms = float(str(max_severity_str).strip())
+                      return (cvss3_band(ms), ms, "max_severity")
+                  except Exception:
+                      pass
+              if v2_scores:
+                  best = max(v2_scores)
+                  return (cvss2_band(best), best, "cvss2")
+              if db_labels:
+                  best = max(db_labels, key=lambda l: RANK[l])
+                  return (best, None, "db")
+              return ("UNRATED", None, "cvss4_unscored" if has_v4 else "none")
+
+          # ---- Load outcomes.txt ----
+          outcomes = {}
+          for ln in load_text("outcomes.txt").splitlines():
+              if "=" in ln:
+                  k, v = ln.split("=", 1)
+                  outcomes[k.strip()] = v.strip()
+
+          scope_info = load_json("scope.json") or {}
+          scope_mode = scope_info.get("mode", "full")
+
+          # ---- Parse all 14 scanners into normalized findings + error tracking ----
+          findings_by_tool = {t: [] for t in ALL_TOOLS}
+          error_tools = set()
+
+          def check_numeric_nonzero(tool):
+              st = outcomes.get(tool)
+              return st is not None and st.isdigit() and st != "0"
+
+          # 1. gitleaks (NEVER emit Secret or Match!)
+          d = load_json("gitleaks.json")
+          if isinstance(d, list):
+              for x in d:
+                  if not isinstance(x, dict):
+                      continue
+                  loc = f"{rel(x.get('File', '?'))}:{x.get('StartLine', '?')}"
+                  desc = x.get("Description") or x.get("RuleID") or ""
+                  findings_by_tool["gitleaks"].append(mk("gitleaks", x.get("RuleID", "?"), "UNRATED", loc, desc))
+          elif check_numeric_nonzero("gitleaks"):
+              error_tools.add("gitleaks")
+
+          # 2. zizmor (skip ignored == True)
+          d = load_json("zizmor.json")
+          if isinstance(d, list):
+              for x in d:
+                  if not isinstance(x, dict) or x.get("ignored") is True:
+                      continue
+                  loc = ""
+                  try:
+                      l0 = x["locations"][0]
+                      path = l0["symbolic"]["key"]["Local"]["verbatim_path"]
+                      row = None
+                      try:
+                          row = l0["concrete"]["location"]["start_point"]["row"]
+                      except Exception:
+                          pass
+                      loc = f"{path}:{row + 1}" if isinstance(row, int) else path
+                  except Exception:
+                      pass
+                  sev = norm_label((x.get("determinations") or {}).get("severity"))
+                  findings_by_tool["zizmor"].append(mk("zizmor", x.get("ident", "?"), sev, loc, x.get("desc", "")))
+          elif check_numeric_nonzero("zizmor"):
+              error_tools.add("zizmor")
+
+          # 3. opengrep
+          d = load_json("opengrep.json")
+          if isinstance(d, dict) and isinstance(d.get("results"), list):
+              for x in d["results"]:
+                  short = str(x.get("check_id", "?")).split(".")[-1]
+                  extra = x.get("extra") or {}
+                  sev = norm_label(extra.get("severity"))
+                  line = (x.get("start") or {}).get("line", "")
+                  loc = f"{rel(x.get('path', '?'))}:{line}" if line != "" else rel(x.get("path", "?"))
+                  findings_by_tool["opengrep"].append(mk("opengrep", short, sev, loc, extra.get("message", "")))
+          elif check_numeric_nonzero("opengrep"):
+              error_tools.add("opengrep")
+
+          # 4. trivy (Vulnerabilities + Misconfigurations + Secrets; NEVER emit Match or Code!)
+          d = load_json("trivy.json")
+          if isinstance(d, dict) and ("Results" in d or "SchemaVersion" in d):
+              for res in d.get("Results") or []:
+                  if not isinstance(res, dict):
+                      continue
+                  target = res.get("Target", "")
+                  for v in res.get("Vulnerabilities") or []:
+                      sev = norm_label(v.get("Severity"))
+                      msg = f"{v.get('PkgName', '?')} {v.get('InstalledVersion', '?')} — {v.get('Title', '')}"
+                      findings_by_tool["trivy"].append(mk("trivy", v.get("VulnerabilityID", "?"), sev, target, msg))
+                  for m in res.get("Misconfigurations") or []:
+                      sev = norm_label(m.get("Severity"))
+                      findings_by_tool["trivy"].append(mk("trivy", m.get("ID", "?"), sev, target, m.get("Title", "")))
+                  for s in res.get("Secrets") or []:
+                      sev = norm_label(s.get("Severity"))
+                      line = s.get("StartLine", "")
+                      loc = f"{target}:{line}" if line != "" else target
+                      msg = f"Secret detected: {s.get('Title') or s.get('Category') or s.get('RuleID', 'secret')}"
+                      findings_by_tool["trivy"].append(mk("trivy", s.get("RuleID", "secret"), sev, loc, msg))
+          elif check_numeric_nonzero("trivy"):
+              error_tools.add("trivy")
+
+          # 5. osv-scanner (deduped alias groups + 4-tier severity waterfall)
+          d = load_json("osv.json")
+          if isinstance(d, dict) and "results" in d:
+              for res in d.get("results") or []:
+                  if not isinstance(res, dict):
+                      continue
+                  for pkg in res.get("packages") or []:
+                      if not isinstance(pkg, dict):
+                          continue
+                      pinfo = pkg.get("package") or {}
+                      name = pinfo.get("name", "?")
+                      eco = pinfo.get("ecosystem", "?")
+                      loc = f"{eco}: {name}"
+                      vulns_by_id = {v.get("id"): v for v in (pkg.get("vulnerabilities") or []) if isinstance(v, dict) and v.get("id")}
+                      groups = pkg.get("groups") or []
+                      if groups:
+                          for grp in groups:
+                              if not isinstance(grp, dict):
+                                  continue
+                              ids = [i for i in (grp.get("ids") or []) if i]
+                              gvulns = [vulns_by_id[i] for i in ids if i in vulns_by_id]
+                              sev, score, src = osv_group_sev(gvulns, grp.get("max_severity"))
+                              primary = gvulns[0] if gvulns else {}
+                              gid = ids[0] if ids else primary.get("id", "?")
+                              msg = primary.get("summary") or primary.get("details") or ""
+                              if src == "cvss4_unscored":
+                                  msg = (msg + " [CVSS_V4 vector only]").strip()
+                              findings_by_tool["osv"].append(mk("osv", gid, sev, loc, msg, score=score, source=src))
+                      else:
+                          for v in pkg.get("vulnerabilities") or []:
+                              if not isinstance(v, dict):
+                                  continue
+                              sev, score, src = osv_group_sev([v], None)
+                              msg = v.get("summary") or v.get("details") or ""
+                              if src == "cvss4_unscored":
+                                  msg = (msg + " [CVSS_V4 vector only]").strip()
+                              findings_by_tool["osv"].append(mk("osv", v.get("id", "?"), sev, loc, msg, score=score, source=src))
+          elif check_numeric_nonzero("osv"):
+              error_tools.add("osv")
+
+          # 6. bandit
+          d = load_json("bandit.json")
+          if isinstance(d, dict) and isinstance(d.get("results"), list):
+              for x in d["results"]:
+                  rid = x.get("test_id") or x.get("test_name") or x.get("issue_name", "?")
+                  sev = norm_label(x.get("issue_severity"))
+                  loc = f"{rel(x.get('filename', '?'))}:{x.get('line_number', '?')}"
+                  findings_by_tool["bandit"].append(mk("bandit", rid, sev, loc, x.get("issue_text", "")))
+          elif check_numeric_nonzero("bandit"):
+              error_tools.add("bandit")
+
+          # 7. ruff
+          d = load_json("ruff.json")
+          if isinstance(d, list):
+              for x in d:
+                  if not isinstance(x, dict):
+                      continue
+                  row = (x.get("location") or {}).get("row", "?")
+                  loc = f"{rel(x.get('filename', '?'))}:{row}"
+                  findings_by_tool["ruff"].append(mk("ruff", x.get("code", "?"), "UNRATED", loc, x.get("message", "")))
+          elif check_numeric_nonzero("ruff"):
+              error_tools.add("ruff")
+
+          # 8. gosec (indexed multi-module)
+          gosec_meta = load_json("gosec-meta.json") or {}
+          gosec_files = indexed_files("gosec", ".json")
+          gosec_ok = False
+          for idx, fp in gosec_files:
+              d = load_json(fp)
+              if isinstance(d, dict) and isinstance(d.get("Issues"), list):
+                  gosec_ok = True
+                  mod_dir = gosec_meta.get(idx, ".")
+                  for x in d["Issues"]:
+                      sev = norm_label(x.get("severity"))
+                      frel = join_mod(mod_dir, x.get("file", "?"))
+                      loc = f"{frel}:{x.get('line', '?')}"
+                      findings_by_tool["gosec"].append(mk("gosec", x.get("rule_id", "?"), sev, loc, x.get("details", "")))
+          if not gosec_ok and check_numeric_nonzero("gosec"):
+              error_tools.add("gosec")
+
+          # 9. govulncheck (indexed JSONL stream; keep symbol-reachable findings)
+          govuln_files = indexed_files("govulncheck", ".jsonl")
+          govuln_ok = False
+          for idx, fp in govuln_files:
+              items = load_jsonl(fp)
+              if items is None:
+                  continue
+              govuln_ok = True
+              osvs = {}
+              raw_findings = []
+              for obj in items:
+                  if isinstance(obj.get("osv"), dict) and obj["osv"].get("id"):
+                      osvs[obj["osv"]["id"]] = obj["osv"]
+                  if isinstance(obj.get("finding"), dict):
+                      raw_findings.append(obj["finding"])
+              for fnd in raw_findings:
+                  trace = fnd.get("trace") or []
+                  # Symbol-reachable only (at least one frame with a function)
+                  if not any(isinstance(fr, dict) and fr.get("function") for fr in trace):
+                      continue
+                  oid = fnd.get("osv", "?")
+                  osv_obj = osvs.get(oid, {})
+                  sev, score, src = osv_group_sev([osv_obj], None) if osv_obj else ("UNRATED", None, "none")
+                  fr0 = next((fr for fr in trace if isinstance(fr, dict) and fr.get("function")), {})
+                  mod = fr0.get("module") or ""
+                  fn = fr0.get("function") or ""
+                  loc = f"{mod} ({fn})" if mod and fn else (mod or fn)
+                  msg = osv_obj.get("summary") or osv_obj.get("details") or f"Reachable vulnerability {oid}"
+                  findings_by_tool["govulncheck"].append(mk("govulncheck", oid, sev, loc, msg, score=score, source=src))
+          if not govuln_ok and check_numeric_nonzero("govulncheck"):
+              error_tools.add("govulncheck")
+
+          # 10. cargo-audit (indexed multi-lockfile, CVSS v3.1/v3.0/v2.0 derivation)
+          ca_meta = load_json("cargo-audit-meta.json") or {}
+          ca_files = indexed_files("cargo-audit", ".json")
+          ca_ok = False
+          for idx, fp in ca_files:
+              d = load_json(fp)
+              if isinstance(d, dict) and isinstance(d.get("vulnerabilities"), dict):
+                  ca_ok = True
+                  lock_path = ca_meta.get(idx, "Cargo.lock")
+                  for x in (d["vulnerabilities"].get("list") or []):
+                      if not isinstance(x, dict):
+                          continue
+                      adv = x.get("advisory") or {}
+                      pkg = x.get("package") or {}
+                      cvss_str = adv.get("cvss")
+                      sev, score, src = "UNRATED", None, "none"
+                      if isinstance(cvss_str, str) and cvss_str.strip():
+                          sc3 = calc_cvss3(cvss_str)
+                          if sc3 is not None:
+                              sev, score, src = cvss3_band(sc3), sc3, "cvss3"
+                          elif not cvss_str.strip().startswith("CVSS:4"):
+                              sc2 = calc_cvss2(cvss_str)
+                              if sc2 is not None:
+                                  sev, score, src = cvss2_band(sc2), sc2, "cvss2"
+                      elif adv.get("cvss_score") is not None:
+                          try:
+                              sc = float(adv["cvss_score"])
+                              sev, score, src = cvss3_band(sc), sc, "cvss_score"
+                          except Exception:
+                              pass
+                      msg = f"{pkg.get('name', '?')} {pkg.get('version', '?')} — {adv.get('title', '')}"
+                      findings_by_tool["cargo-audit"].append(mk("cargo-audit", adv.get("id", "?"), sev, lock_path, msg, score=score, source=src))
+          if not ca_ok and check_numeric_nonzero("cargo-audit"):
+              error_tools.add("cargo-audit")
+
+          # 11. cargo-deny (indexed JSONL stream; type == "diagnostic" and fields.severity == "error")
+          cd_meta = load_json("cargo-deny-meta.json") or {}
+          cd_files = indexed_files("cargo-deny", ".jsonl")
+          cd_ok = False
+          for idx, fp in cd_files:
+              items = load_jsonl(fp)
+              if items is None:
+                  continue
+              cd_ok = True
+              crate_dir = cd_meta.get(idx, ".")
+              for obj in items:
+                  if obj.get("type") != "diagnostic":
+                      continue
+                  fields = obj.get("fields") or {}
+                  if str(fields.get("severity") or "").lower() != "error":
+                      continue
+                  rid = fields.get("code") or "deny"
+                  msg = fields.get("message") or ""
+                  loc = os.path.join(crate_dir, "deny.toml") if crate_dir not in ("", ".") else "deny.toml"
+                  findings_by_tool["cargo-deny"].append(mk("cargo-deny", rid, "UNRATED", loc, msg))
+          if not cd_ok and check_numeric_nonzero("cargo-deny"):
+              error_tools.add("cargo-deny")
+
+          # 12. lockfile-lint
+          t_lint = load_text("lockfile-lint.txt")
+          if t_lint and "No issues detected" not in t_lint:
+              cur_lock = ""
+              for ln in t_lint.splitlines():
+                  s = ln.strip()
+                  if not s:
+                      continue
+                  if s.startswith("=== ") and s.endswith(" ==="):
+                      cur_lock = s[4:-4].strip()
+                      continue
+                  if "issues detected" in s.lower():
+                      continue
+                  findings_by_tool["lockfile-lint"].append(mk("lockfile-lint", "lockfile", "UNRATED", cur_lock, s))
+          elif not t_lint and check_numeric_nonzero("lockfile-lint"):
+              error_tools.add("lockfile-lint")
+
+          # 13. npm-audit (indexed multi-lockfile; ALL severities)
+          npm_meta = load_json("npm-audit-meta.json") or {}
+          npm_files = indexed_files("npm-audit", ".json")
+          npm_ok = False
+          for idx, fp in npm_files:
+              d = load_json(fp)
+              if isinstance(d, dict) and isinstance(d.get("vulnerabilities"), dict):
+                  npm_ok = True
+                  ndir = npm_meta.get(idx, ".")
+                  loc = os.path.join(ndir, "package-lock.json") if ndir not in ("", ".") else "package-lock.json"
+                  for name, v in d["vulnerabilities"].items():
+                      if not isinstance(v, dict):
+                          continue
+                      sev = norm_label(v.get("severity"))
+                      title = ""
+                      for entry in v.get("via") or []:
+                          if isinstance(entry, dict) and entry.get("title"):
+                              title = entry["title"]
+                              break
+                      msg = f"range {v.get('range', '?')} — {title}" if title else f"range {v.get('range', '?')}"
+                      findings_by_tool["npm-audit"].append(mk("npm-audit", name, sev, loc, msg))
+          if not npm_ok and check_numeric_nonzero("npm-audit"):
+              error_tools.add("npm-audit")
+
+          # 14. clamscan (FOUND -> CRITICAL policy; missing "Infected files:" -> error)
+          t_clam = load_text("clamscan.txt")
+          clam_st = outcomes.get("clamav", "")
+          if t_clam:
+              if "Infected files:" not in t_clam:
+                  if clam_st and not clam_st.startswith("skipped"):
+                      error_tools.add("clamav")
+              else:
+                  for ln in t_clam.splitlines():
+                      if " FOUND" not in ln:
+                          continue
+                      path, _, sig = ln.partition(": ")
+                      sig_name = sig.replace("FOUND", "").strip()
+                      findings_by_tool["clamav"].append(mk("clamav", "FOUND", "CRITICAL", rel(path.strip()), sig_name, source="policy"))
+          elif check_numeric_nonzero("clamav"):
+              error_tools.add("clamav")
+
+          # ---- Build 14-row table & gating result ----
+          DISPLAY = [
+              ("Secrets (gitleaks)", "gitleaks"),
+              ("Workflow hardening (zizmor)", "zizmor"),
+              ("SAST (opengrep)", "opengrep"),
+              ("Dependencies, IaC & secrets (trivy)", "trivy"),
+              ("Dependency CVEs (osv-scanner)", "osv"),
+              ("Bandit (python)", "bandit"),
+              ("Ruff S-rules (python)", "ruff"),
+              ("gosec (go)", "gosec"),
+              ("govulncheck (go)", "govulncheck"),
+              ("cargo-audit (rust)", "cargo-audit"),
+              ("cargo-deny (rust)", "cargo-deny"),
+              ("lockfile-lint (node)", "lockfile-lint"),
+              ("npm audit (node)", "npm-audit"),
+              ("Malware (clamscan)", "clamav"),
+          ]
+
+          def skip_label(raw_st):
+              if raw_st == "skipped:no-targets":
+                  return "⏭️ skipped (no changes)" if scope_mode == "diff" else "⏭️ skipped (none)"
+              if raw_st == "skipped:profile":
+                  return "⏭️ skipped (pr profile)"
+              if raw_st == "skipped:no-binary":
+                  return "⏭️ skipped (not installed)"
+              return "⏭️ skipped"
+
+          def counts_cell(items):
+              if not items:
+                  return "0"
+              c = collections.Counter(x["sev"] for x in items)
+              parts = []
+              for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO", "UNRATED"):
+                  if c.get(k):
+                      parts.append(f"{EMOJI[k]} {c[k]} {k}")
+              return ", ".join(parts)
+
+          table_rows = []
+          total_count = 0
+          gated_count = 0
+          affected_tools = 0
+          ran_count = 0
+          no_binary_count = 0
+          gated_breakdown = collections.Counter()
+
+          for label, tool in DISPLAY:
+              raw_st = outcomes.get(tool, "")
+              items = findings_by_tool[tool]
+              n = len(items)
+              g = sum(1 for x in items if x["gated"])
+              total_count += n
+              gated_count += g
+              if n > 0:
+                  affected_tools += 1
+              for x in items:
+                  if x["gated"]:
+                      if x["sev"] == "UNRATED":
+                          gated_breakdown[f"UNRATED [{tool}]"] += 1
+                      else:
+                          gated_breakdown[x["sev"]] += 1
+
+              if tool in error_tools:
+                  st_cell = "💥 error"
+                  f_cell = counts_cell(items) if n else "error"
+                  b_cell = "**error**" if (GATING_ENABLED and FAIL_ON_SEVERITY != "none") else "0 (error)"
+                  ran_count += 1
+              elif n > 0 and g > 0:
+                  st_cell = "❌ fail"
+                  f_cell = counts_cell(items)
+                  all_unrated = all(x["sev"] == "UNRATED" for x in items if x["gated"])
+                  b_cell = f"**{g}** (unrated)" if all_unrated else f"**{g}**"
+                  ran_count += 1
+              elif n > 0:
+                  st_cell = "⚠️ warn"
+                  f_cell = counts_cell(items)
+                  b_cell = "0 (warn-only)" if (tool not in UNRATED_SET and all(x["sev"] == "UNRATED" for x in items)) else "0"
+                  ran_count += 1
+              elif raw_st.startswith("skipped"):
+                  st_cell = skip_label(raw_st)
+                  f_cell = "—"
+                  b_cell = "0"
+                  if raw_st == "skipped:no-binary":
+                      no_binary_count += 1
+              elif raw_st.isdigit():
+                  st_cell = "✅ pass"
+                  f_cell = "0"
+                  b_cell = "0"
+                  ran_count += 1
+              else:
+                  st_cell = "⏭️ skipped"
+                  f_cell = "—"
+                  b_cell = "0"
+
+              table_rows.append(f"| {label} | {st_cell} | {f_cell} | {b_cell} |")
+
+          error_blocking = bool(error_tools) and GATING_ENABLED and FAIL_ON_SEVERITY != "none"
+          should_fail = (gated_count > 0) or error_blocking
+
+          summary_parts = []
+          if gated_count > 0:
+              bd = ", ".join(f"{v} {k}" for k, v in sorted(gated_breakdown.items()))
+              summary_parts.append(f"{gated_count} blocking finding{'s' if gated_count != 1 else ''} ({bd})")
+          if error_blocking:
+              summary_parts.append(f"scanner errors: {', '.join(sorted(error_tools))}")
+          gate_summary = "; ".join(summary_parts) if summary_parts else "0 blocking findings"
+
+          gate_result = {
+              "should_fail": should_fail,
+              "gated_count": gated_count,
+              "total_count": total_count,
+              "error_tools": sorted(error_tools),
+              "summary": gate_summary,
+          }
+          (R / "gate-result.json").write_text(json.dumps(gate_result, indent=2), encoding="utf-8")
+
+          # ---- Render header + scope/policy banner ----
+          try:
+              db_updated = pathlib.Path(DB_UPDATED_AT_PATH).read_text(encoding="utf-8").strip() or "unknown"
+          except Exception:
+              db_updated = "unknown"
+
+          scope_tag = "diff-scoped" if scope_mode == "diff" else "full"
+          header = [f"## Security scan (`{PROFILE or 'unknown'}` · {scope_tag})", ""]
+
+          fb = scope_info.get("fallback_reason") or ""
+          if scope_mode == "diff":
+              bsha = (scope_info.get("diff_base") or "")[:7]
+              hsha = (scope_info.get("diff_head") or "")[:7]
+              ccnt = scope_info.get("changed_count", 0)
+              ev = scope_info.get("event") or "event"
+              scope_line = f"- **Scope:** `diff` (`{ev}`: `{bsha}..{hsha}`, {ccnt} changed file{'s' if ccnt != 1 else ''})"
+              if fb:
+                  scope_line += f" *({fb})*"
+          else:
+              if fb:
+                  scope_line = f"- **Scope:** `full` *(fallback from `{scope_info.get('requested', 'diff')}`: {fb})*"
+              else:
+                  scope_line = "- **Scope:** `full`"
+          header.append(scope_line)
+
+          if not GATING_ENABLED:
+              header.append("- **Gate policy:** disabled (`fail-on-findings: false` — consider migrating to `fail-on-severity: none`)")
+          else:
+              unr_desc = ", ".join(sorted(UNRATED_SET)) if UNRATED_SET else "none"
+              sev_desc = "none" if FAIL_ON_SEVERITY == "none" else f"`>= {FAIL_ON_SEVERITY.upper()}`"
+              header.append(f"- **Gate policy:** rated {sev_desc} · unrated: `{unr_desc}`")
+          header.append(f"- **Baked scanner DBs updated:** `{db_updated}`")
+
+          # ---- Verdict line ----
+          artifact = f"security-reports-{PROFILE}" if PROFILE else "security-reports-*"
+          if should_fail:
+              err_suffix = f" · scanner errors: {', '.join(sorted(error_tools))}" if error_tools else ""
+              verdict = (
+                  f"❌ **Build blocked: {gated_count} blocking finding{'s' if gated_count != 1 else ''} "
+                  f"({total_count} total) across {affected_tools} scanner{'s' if affected_tools != 1 else ''}**"
+                  f"{err_suffix} — details below; full reports in `{artifact}`."
+              )
+          elif total_count > 0:
+              verdict = (
+                  f"⚠️ **0 blocking findings ({total_count} below-threshold / non-gated across "
+                  f"{affected_tools} scanner{'s' if affected_tools != 1 else ''})** — details below; "
+                  f"full reports in `{artifact}`."
+              )
+          elif ran_count > 0:
+              verdict = "✅ **No findings** — every scanner that ran came back clean."
+          elif no_binary_count > 0:
+              verdict = "⚠️ **No scanners ran** — check the runner image has the security tools baked in."
+          else:
+              verdict = "✅ **No scannable changes in diff** — all applicable scanners skipped cleanly."
+
+          out = "\n".join(header) + "\n\n" + verdict + "\n\n"
+          out += "| Scanner | Status | Findings | Blocking |\n|---|---|---|---|\n"
+          out += "\n".join(table_rows) + "\n"
+
+          # ---- Collapsible per-scanner detail tables (Gate col, blocking-first, 50 cap, dedupe) ----
           sections = []
-          def add(title, rows):
-              # rows: (id, severity, location, message); dedupe exact rows, worst-first
+          for label, tool in DISPLAY:
+              items = findings_by_tool[tool]
+              if not items:
+                  continue
               seen = {}
               order = []
-              for rid, sev, loc, msg in rows:
-                  key = (rid, sev, loc, msg)
+              for x in items:
+                  key = (x["id"], x["sev"], x["score"], x["source"], x["loc"], x["msg"], x["gated"])
                   if key in seen:
                       seen[key] += 1
                   else:
                       seen[key] = 1
                       order.append(key)
               deduped = [(k, seen[k]) for k in order]
-              deduped.sort(key=lambda kv: sev_rank(kv[0][1]))
-              if not deduped:
-                  return
-              head = f"### {title}"
+              # Blocking-first, then worst-severity-first
+              deduped.sort(key=lambda kv: (0 if kv[0][6] else 1, -RANK.get(kv[0][1], 0), -(kv[0][2] or -1)))
+
+              head = f"### {label}"
               if len(deduped) > MAX_PER:
                   head += f" ({len(deduped)} findings, first {MAX_PER} shown)"
-              lines = [head, "", "| ID | Severity | Location | Finding |", "|---|---|---|---|"]
-              for (rid, sev, loc, msg), dup in deduped[:MAX_PER]:
-                  finding = clean(msg, 160)
+              lines = [head, "", "| ID | Severity | Gate | Location | Finding |", "|---|---|---|---|---|"]
+              for (rid, sev, score, src, loc, msg, gated), dup in deduped[:MAX_PER]:
+                  if src == "policy":
+                      sev_cell = f"{EMOJI[sev]} {sev} (policy)"
+                  elif score is not None:
+                      sev_cell = f"{EMOJI[sev]} {sev} ({score:.1f})"
+                  else:
+                      sev_cell = f"{EMOJI[sev]} {sev}"
+                  gate_cell = "🚫 block" if gated else "—"
+                  finding_txt = clean(msg, 160)
                   if dup > 1:
-                      finding += f" (×{dup})"
-                  sevtxt = clean(sev, 20)
-                  sevcell = f"{sev_emoji(sevtxt)} {sevtxt}" if sevtxt and sev_emoji(sevtxt) else (sevtxt or "—")
-                  lines.append(f"| **{clean(rid, 80)}** | {sevcell} | {loc_cell(loc)} | {finding} |")
+                      finding_txt += f" (×{dup})"
+                  lines.append(f"| **{clean(rid, 80)}** | {sev_cell} | {gate_cell} | {loc_cell(loc)} | {finding_txt} |")
               if len(deduped) > MAX_PER:
                   lines.append(f"\n_…and {len(deduped) - MAX_PER} more in the artifact._")
               sections.append("\n".join(lines))
 
-          d = load("gitleaks.json")
-          if isinstance(d, list) and d:
-              add("Secrets (gitleaks)", [
-                  (x.get("RuleID", "?"), "", f"{rel(x.get('File','?'))}:{x.get('StartLine','?')}", x.get("Description", ""))
-                  for x in d if isinstance(x, dict)])
-
-          d = load("zizmor.json")
-          if isinstance(d, list) and d:
-              rows = []
-              for x in d:
-                  if not isinstance(x, dict):
-                      continue
-                  loc = ""
-                  try:
-                      loc = x["locations"][0]["symbolic"]["key"]["Local"]["verbatim_path"]
-                  except Exception:
-                      pass
-                  rows.append((x.get("ident", "?"), (x.get("determinations") or {}).get("severity", "?"), loc, x.get("desc", "")))
-              add("Workflow hardening (zizmor)", rows)
-
-          d = load("opengrep.json")
-          if isinstance(d, dict) and d.get("results"):
-              rows = []
-              for x in d["results"]:
-                  short = str(x.get("check_id", "?")).split(".")[-1]
-                  sev = (x.get("extra") or {}).get("severity", "?")
-                  rows.append((short, sev, f"{rel(x.get('path','?'))}:{((x.get('start') or {}).get('line'), '')[0]}",
-                               (x.get("extra") or {}).get("message", "")))
-              add("SAST (opengrep)", rows)
-
-          d = load("trivy.json")
-          if isinstance(d, dict) and d.get("Results"):
-              rows = []
-              for res in d["Results"]:
-                  for v in res.get("Vulnerabilities") or []:
-                      rows.append((v.get("VulnerabilityID", "?"), v.get("Severity", "?"), res.get("Target", ""),
-                                   f"{v.get('PkgName','?')} {v.get('InstalledVersion','?')} — {v.get('Title','')}"))
-                  for m in res.get("Misconfigurations") or []:
-                      rows.append((m.get("ID", "?"), m.get("Severity", "?"), res.get("Target", ""), m.get("Title", "")))
-              add("Dependencies/IaC/secrets (trivy)", rows)
-
-          d = load("osv.json")
-          if isinstance(d, dict) and d.get("results"):
-              rows = []
-              for res in d["results"]:
-                  for pkg in res.get("packages") or []:
-                      name = (pkg.get("package") or {}).get("name", "?")
-                      eco = (pkg.get("package") or {}).get("ecosystem", "?")
-                      for v in pkg.get("vulnerabilities") or []:
-                          rows.append((v.get("id", "?"), "", f"{eco}: {name}", v.get("summary") or v.get("details", "")))
-              add("Dependency CVEs (osv-scanner)", rows)
-
-          d = load("bandit.json")
-          if isinstance(d, dict) and d.get("results"):
-              add("Bandit (python)", [
-                  (x.get("test_id") or x.get("test_name") or x.get("issue_name", "?"), x.get("issue_severity", "?"),
-                   f"{rel(x.get('filename','?'))}:{x.get('line_number','?')}", x.get("issue_text", ""))
-                  for x in d["results"]])
-
-          d = load("ruff.json")
-          if isinstance(d, list) and d:
-              rows = []
-              for x in d:
-                  loc = x.get("location") or {}
-                  rows.append((x.get("code", "?"), "", f"{rel(x.get('filename','?'))}:{loc.get('row','?')}", x.get("message", "")))
-              add("Ruff S-rules (python)", rows)
-
-          d = load("gosec.json")
-          if isinstance(d, dict) and d.get("Issues"):
-              add("gosec (go)", [
-                  (x.get("rule_id", "?"), x.get("severity", "?"), f"{rel(x.get('file','?'))}:{x.get('line','?')}", x.get("details", ""))
-                  for x in d["Issues"]])
-
-          d = load("cargo-audit.json")
-          if isinstance(d, dict):
-              lst = ((d.get("vulnerabilities") or {}).get("list")) or []
-              rows = []
-              for x in lst:
-                  adv = x.get("advisory") or {}
-                  pkg = x.get("package") or {}
-                  rows.append((adv.get("id", "?"), "", "", f"{pkg.get('name','?')} {pkg.get('version','?')} — {adv.get('title','')}"))
-              add("cargo-audit (rust)", rows)
-
-          d = load("npm-audit.json")
-          if isinstance(d, dict) and d.get("vulnerabilities"):
-              rows = []
-              for name, v in d["vulnerabilities"].items():
-                  if v.get("severity") not in ("high", "critical"):
-                      continue
-                  title = ""
-                  for entry in v.get("via") or []:
-                      if isinstance(entry, dict) and entry.get("title"):
-                          title = entry["title"]
-                          break
-                  rows.append((name, v.get("severity", "?"), "", f"range {v.get('range','?')} — {title}"))
-              add("npm audit (node)", rows)
-
-          t = text("lockfile-lint.txt")
-          if t and "No issues detected" not in t:
-              add("lockfile-lint (node)", [
-                  ("—", "", "", ln.strip()) for ln in t.splitlines()
-                  if ln.strip() and "issues detected" not in ln.lower()])
-
-          t = text("clamscan.txt")
-          if t:
-              rows = []
-              for ln in t.splitlines():
-                  if "FOUND" not in ln:
-                      continue
-                  path, _, sig = ln.partition(": ")
-                  rows.append(("FOUND", "", rel(path.strip()), sig.replace("FOUND", "").strip()))
-              add("Malware (clamscan)", rows)
-
           if sections:
-              out += "\n<details><summary>Findings detail (first " + str(MAX_PER) + " per scanner; full reports in the artifact)</summary>\n\n"
+              out += f"\n<details><summary>Findings detail (first {MAX_PER} per scanner; full reports in the artifact)</summary>\n\n"
               out += "\n\n".join(sections)
               out += "\n\n</details>\n"
 
           raw = out.encode("utf-8", "replace")
-          if len(raw) > 900_000:
-              out = raw[:900_000].decode("utf-8", "ignore") + "\n\n…(truncated to fit the 1 MiB step-summary limit; see artifact)\n"
+          if len(raw) > MAX_BYTES:
+              out = raw[:MAX_BYTES].decode("utf-8", "ignore") + "\n\n…(truncated to fit the 1 MiB step-summary limit; see artifact)\n"
           sys.stdout.write(out)
           PYEOF
-          failed=$(awk -F= 'NF==2 && $2!="0" && $2!="skipped" {f=1} END{print f+0}' reports/outcomes.txt 2>/dev/null || echo 0)
-          if [ "$failed" = 1 ] && [ "$FAIL_ON_FINDINGS" = "true" ]; then
-            echo "::error::Security scan found issues (fail-on-findings=true)."
-            exit 1
+
+          if [ -f reports/gate-result.json ]; then
+            python3 - "$FAIL_ON_SEVERITY" "$FAIL_ON_UNRATED" <<'PYEOF'
+          import json, sys
+          sev, unr = sys.argv[1], sys.argv[2]
+          res = json.load(open("reports/gate-result.json", encoding="utf-8"))
+          if res.get("should_fail"):
+              print(f"::error::Security scan failed: {res.get('summary', 'blocking findings')} (policy: fail-on-severity={sev}, fail-on-unrated={unr}).")
+              sys.exit(1)
+          PYEOF
           fi
 
       - name: Upload reports

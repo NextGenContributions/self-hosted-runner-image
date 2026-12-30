@@ -93,8 +93,7 @@ third-party SARIF uploads on private repos, so no SARIF upload is attempted.
 
 ### Using the reusable workflow from a private repo
 
-PR fast check (gitleaks, zizmor, opengrep, plus auto-detected
-python/go/rust/node checks):
+PR diff-scoped check (default — fast, fails on `HIGH`+ & secrets/supply-chain):
 
 ```yaml
 name: Security (PR)
@@ -105,9 +104,20 @@ jobs:
     with:
       runs-on: self-hosted
       profile: pr
+      # Defaults: scan-scope: auto (diff on PR), fail-on-severity: high,
+      #           fail-on-unrated: default (gitleaks, govulncheck, lockfile-lint, cargo-deny)
 ```
 
-Nightly / main full scan (adds Trivy, OSV-Scanner, ClamAV):
+PR with explicit full-repo scan opt-in:
+
+```yaml
+    with:
+      runs-on: self-hosted
+      profile: pr
+      scan-scope: full
+```
+
+Nightly / `main` full scan (critical-only gating example):
 
 ```yaml
 name: Security (Full)
@@ -123,13 +133,47 @@ jobs:
     with:
       runs-on: self-hosted
       profile: full
-      fail-on-findings: true
+      fail-on-severity: critical   # critical | high (default) | medium | low | info | none
 ```
 
-Inputs: `runs-on` (default `self-hosted`), `profile` (`pr`|`full`, default
-`pr`), `fail-on-findings` (default `true`; set `false` while onboarding a
-repo), `trivy-severity` (default `HIGH,CRITICAL`), `offline-db` (default
-`true` — use the baked weekly DBs).
+Push with diff-scoped opt-out + custom unrated toggles:
+
+```yaml
+    with:
+      runs-on: self-hosted
+      profile: pr
+      scan-scope: diff
+      fail-on-severity: medium
+      fail-on-unrated: 'default,+ruff,-govulncheck'
+```
+
+Report-only / onboarding mode:
+
+```yaml
+    with:
+      runs-on: self-hosted
+      profile: full
+      fail-on-severity: none   # replaces legacy fail-on-findings: false (still supported)
+```
+
+#### Inputs
+
+| Input | Default | Description |
+|---|---|---|
+| `runs-on` | `self-hosted` | Runner label(s) to target. |
+| `profile` | `pr` | `pr` = fast checks (`gitleaks`, `zizmor`, `opengrep`, language scanners); `full` = adds `trivy`, `osv-scanner`, `npm-audit`, `clamscan`. |
+| `scan-scope` | `auto` | `auto` = `diff` on PR events and `full` elsewhere; `diff` = opt out to diff scan; `full` = opt in to full-repo scan. |
+| `fail-on-severity` | `high` | Minimum rated severity that fails the job: `critical`, `high`, `medium`, `low`, `info` (alias `all`), or `none`. |
+| `fail-on-unrated` | `default` | Controls `UNRATED` findings: `default` (`gitleaks, govulncheck, lockfile-lint, cargo-deny`, or empty when `fail-on-severity: none`), `all`, `none`, or CSV (`default,+tool,-tool`). `ruff` is warn-only by default. |
+| `fail-on-findings` | `true` | Legacy master switch. `false` disables job failure (report-only). Deprecated in favor of `fail-on-severity: none`. |
+| `trivy-severity` | `''` | Optional comma-separated Trivy severity filter. When empty, Trivy emits all severities and `fail-on-severity` gates. |
+| `offline-db` | `true` | Use the baked weekly DBs under `/opt/security-dbs`. |
+
+> **Migration note (`@v1`):** Existing callers with `fail-on-findings: false`
+> remain report-only with no changes. Default PR runs are now diff-scoped,
+> default gating is `HIGH`+ plus `{gitleaks, govulncheck, lockfile-lint,
+> cargo-deny}`, and `ruff` is warn-only by default. To restore failing on every
+> finding, set `fail-on-severity: info` and `fail-on-unrated: all`.
 
 Standard ignore files are respected: `.gitleaksignore`, `.trivyignore`,
 `.semgrepignore` (Opengrep), `osv-scanner.toml`, `.bandit`, `deny.toml`
