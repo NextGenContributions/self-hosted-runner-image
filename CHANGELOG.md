@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.0] - 2026-12-31
+
+### Changed
+
+- Merge pull request #14 from NextGenContributions/feat/betterleaks-swap
+- feat: replace gitleaks with betterleaks v2.0.3
+
+
 ## [1.1.0] - 2026-12-28
 
 ### Changed
