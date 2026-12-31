@@ -65,7 +65,7 @@ docker buildx build --platform linux/arm64 -t self-hosted-runner-image:local .
 
 The image ships free, open-source scanners (usable on private repos with no
 license fee or cloud account): **Opengrep** (SAST), **Trivy** (SCA/IaC/secrets),
-**OSV-Scanner** (dependency CVEs + HTML report), **Gitleaks** (secrets),
+**OSV-Scanner** (dependency CVEs + HTML report), **Betterleaks** (secrets),
 **zizmor** (GitHub Actions linting), **ClamAV** (`clamscan`, malware tripwire),
 **Bandit + Ruff** (Python), **govulncheck + gosec** (Go), **cargo-audit +
 cargo-deny** (Rust), and **npm audit + lockfile-lint** (Node).
@@ -108,7 +108,7 @@ jobs:
       runs-on: self-hosted
       profile: lite
       # Defaults: scan-scope: auto (diff on PR), fail-on-severity: high,
-      #           fail-on-unrated: default (gitleaks, govulncheck, lockfile-lint, cargo-deny),
+      #           fail-on-unrated: default (betterleaks, govulncheck, lockfile-lint, cargo-deny),
       #           pr-comment: true
 ```
 
@@ -186,10 +186,10 @@ Report-only / onboarding mode:
 | Input | Default | Description |
 |---|---|---|
 | `runs-on` | `self-hosted` | Runner label(s) to target. |
-| `profile` | `lite` | `lite` = fast checks (`gitleaks`, `zizmor`, `opengrep`, language scanners); `full` = adds `trivy`, `osv-scanner`, `npm-audit`, `clamscan`. *(Deprecated alias: `pr` → `lite`.)* |
+| `profile` | `lite` | `lite` = fast checks (`betterleaks`, `zizmor`, `opengrep`, language scanners); `full` = adds `trivy`, `osv-scanner`, `npm-audit`, `clamscan`. *(Deprecated alias: `pr` → `lite`.)* |
 | `scan-scope` | `auto` | Which files/commits to scan: `auto` = `diff` on PR events and `full` elsewhere; `diff` = changed files only; `full` = entire repo. |
 | `fail-on-severity` | `high` | Minimum rated severity that fails the job: `critical`, `high`, `medium`, `low`, `info` (alias `all`), or `none`. |
-| `fail-on-unrated` | `default` | Controls `UNRATED` findings: `default` (`gitleaks, govulncheck, lockfile-lint, cargo-deny`, or empty when `fail-on-severity: none`), `all`, `none`, or CSV (`default,+tool,-tool`). `ruff` is warn-only by default. |
+| `fail-on-unrated` | `default` | Controls `UNRATED` findings: `default` (`betterleaks, govulncheck, lockfile-lint, cargo-deny`, or empty when `fail-on-severity: none`), `all`, `none`, or CSV (`default,+tool,-tool`). `ruff` is warn-only by default. |
 | `pr-comment` | `true` | Post/update an idempotent PR comment when blocking findings occur (requires caller `pull-requests: write`). No-op on non-PR events. |
 | `trivy-severity` | `''` | Optional comma-separated Trivy severity filter. When empty, Trivy emits all severities and `fail-on-severity` gates. |
 | `offline-db` | `true` | Use the baked weekly DBs under `/opt/security-dbs`. |
@@ -206,7 +206,11 @@ When `pr-comment: true` (default) on `pull_request` / `pull_request_target` even
 > - **`fail-on-findings` removed (breaking):** Callers passing `fail-on-findings: false` must replace it with `fail-on-severity: none` (and optionally `fail-on-unrated: none` for explicitness). Callers passing `fail-on-findings: true` should delete the line (or set `fail-on-severity: info` + `fail-on-unrated: all` to fail on every finding). Under partial unrated-only gating (`fail-on-severity: none` with an explicit `fail-on-unrated` tool list), a crashed gated tool now fails closed instead of warning.
 > - **`profile: pr` renamed to `profile: lite`:** `lite` is now the default and canonical name; `pr` still works as a deprecated alias with a warning and will be removed in `@v2`. Artifact names now use `security-reports-lite` / `security-reports-full`.
 > - **PR comments on blocking findings:** Enabled by default (`pr-comment: true`). Grant `permissions: { contents: read, pull-requests: write }` on the calling PR job so the workflow can post/update comments; without it, the scan still gates normally and logs a warning.
+> - **Gitleaks replaced with Betterleaks (`1.2.0` / `@v1`):** The image now ships `betterleaks` instead of `gitleaks`, and the secrets report file in artifacts is renamed from `gitleaks.json` to `betterleaks.json`. Callers passing `gitleaks` in `fail-on-unrated` (e.g. `default,-gitleaks`) keep working via a deprecated alias with a warning until `@v2`. Both `# betterleaks:allow` and `# gitleaks:allow` inline markers work natively. Legacy `.gitleaks.toml` and commit-pinned 4-part `.gitleaksignore` entries are translated with a migration warning; migrate to `.betterleaks.toml` / `.betterleaksignore` (SHA-256 `match.fingerprint` values).
 
-Standard ignore files are respected: `.gitleaksignore`, `.trivyignore`,
+Standard ignore files are respected: `.betterleaks.toml`, `.betterleaksignore`
+(native; inline `# betterleaks:allow` and `# gitleaks:allow` markers both work,
+and legacy `.gitleaks.toml` / commit-pinned `.gitleaksignore` entries run in
+compatibility mode with a warning), `.trivyignore`,
 `.semgrepignore` (Opengrep), `osv-scanner.toml`, `.bandit`, `deny.toml`
 (cargo-deny, when present).

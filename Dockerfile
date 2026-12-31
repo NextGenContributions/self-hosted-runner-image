@@ -29,9 +29,9 @@ ARG TRIVY_SHA256_ARM64=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc
 ARG OSV_SCANNER_VERSION=2.8.1
 ARG OSV_SCANNER_SHA256_AMD64=57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
 ARG OSV_SCANNER_SHA256_ARM64=883a9bd165b837e92a745ec87d7a307d663420009f553d1a78415a399a7d63fc
-ARG GITLEAKS_VERSION=8.30.1
-ARG GITLEAKS_SHA256_AMD64=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-ARG GITLEAKS_SHA256_ARM64=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+ARG BETTERLEAKS_VERSION=2.0.3
+ARG BETTERLEAKS_SHA256_AMD64=08300905d9c526a19712779ba05084a734ed9fdcc633da72a8ec4a708a6ba2ac
+ARG BETTERLEAKS_SHA256_ARM64=8790663ed57553f56aa8b750773c745fc900a5bf88055a224317fea37f096927
 ARG ZIZMOR_VERSION=1.33.1
 ARG ZIZMOR_SHA256_AMD64=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
 ARG ZIZMOR_SHA256_ARM64=aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35
@@ -139,12 +139,12 @@ COPY --from=cargo-audit-builder /opt/cargo-audit/bin/cargo-audit /usr/local/bin/
 RUN set -eu; \
     case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
       arm64) ARCH=arm64; OG=opengrep_linux_aarch64; OG_SHA=${OPENGREP_SHA256_ARM64}; \
-             TV=Linux-ARM64; TV_SHA=${TRIVY_SHA256_ARM64}; GL=linux_arm64; GL_SHA=${GITLEAKS_SHA256_ARM64}; \
+             TV=Linux-ARM64; TV_SHA=${TRIVY_SHA256_ARM64}; BL=linux_arm64; BL_SHA=${BETTERLEAKS_SHA256_ARM64}; \
              ZZ=aarch64-unknown-linux-gnu; ZZ_SHA=${ZIZMOR_SHA256_ARM64}; \
              CD=aarch64-unknown-linux-musl; CD_SHA=${CARGO_DENY_SHA256_ARM64}; GS=arm64; GS_SHA=${GOSEC_SHA256_ARM64}; \
              OSV_SHA=${OSV_SCANNER_SHA256_ARM64} ;; \
       amd64) ARCH=amd64; OG=opengrep_linux_x86; OG_SHA=${OPENGREP_SHA256_AMD64}; \
-             TV=Linux-64bit; TV_SHA=${TRIVY_SHA256_AMD64}; GL=linux_x64; GL_SHA=${GITLEAKS_SHA256_AMD64}; \
+             TV=Linux-64bit; TV_SHA=${TRIVY_SHA256_AMD64}; BL=linux_x64; BL_SHA=${BETTERLEAKS_SHA256_AMD64}; \
              ZZ=x86_64-unknown-linux-gnu; ZZ_SHA=${ZIZMOR_SHA256_AMD64}; \
              CD=x86_64-unknown-linux-musl; CD_SHA=${CARGO_DENY_SHA256_AMD64}; GS=amd64; GS_SHA=${GOSEC_SHA256_AMD64}; \
              OSV_SHA=${OSV_SCANNER_SHA256_AMD64} ;; \
@@ -157,8 +157,8 @@ RUN set -eu; \
       && tar xzf /tmp/trivy.tgz -C /tmp trivy && install -m 0755 /tmp/trivy /usr/local/bin/trivy; \
     dl osv-scanner "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_${ARCH}" "$OSV_SHA" \
       && install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner; \
-    dl gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${GL}.tar.gz" "$GL_SHA" \
-      && tar xzf /tmp/gitleaks.tgz -C /tmp gitleaks && install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks; \
+    dl betterleaks.tgz "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_${BL}.tar.gz" "$BL_SHA" \
+      && tar xzf /tmp/betterleaks.tgz -C /tmp betterleaks && install -m 0755 /tmp/betterleaks /usr/local/bin/betterleaks; \
     dl zizmor.tgz "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-${ZZ}.tar.gz" "$ZZ_SHA" \
       && tar xzf /tmp/zizmor.tgz -C /tmp zizmor && install -m 0755 /tmp/zizmor /usr/local/bin/zizmor; \
     dl cargo-deny.tgz "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-${CD}.tar.gz" "$CD_SHA" \
@@ -166,7 +166,7 @@ RUN set -eu; \
       && install -m 0755 /tmp/cargo-deny /usr/local/bin/cargo-deny; \
     dl gosec.tgz "https://github.com/securego/gosec/releases/download/v${GOSEC_VERSION}/gosec_${GOSEC_VERSION}_linux_${GS}.tar.gz" "$GS_SHA" \
       && tar xzf /tmp/gosec.tgz -C /tmp gosec && install -m 0755 /tmp/gosec /usr/local/bin/gosec; \
-    rm -f /tmp/opengrep /tmp/trivy.tgz /tmp/trivy /tmp/osv-scanner /tmp/gitleaks.tgz /tmp/gitleaks \
+    rm -f /tmp/opengrep /tmp/trivy.tgz /tmp/trivy /tmp/osv-scanner /tmp/betterleaks.tgz /tmp/betterleaks \
           /tmp/zizmor.tgz /tmp/zizmor /tmp/cargo-deny.tgz /tmp/cargo-deny /tmp/gosec.tgz /tmp/gosec
 
 # Language-specific scanners: pinned Python venv, Go tools, npm lockfile-lint.
