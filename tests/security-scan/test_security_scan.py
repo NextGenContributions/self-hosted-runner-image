@@ -1418,7 +1418,7 @@ class TestMatrixE(unittest.TestCase):
     def test_revision_scoping_and_offline_env(self):
         # Verify YAML env block clears BETTERLEAKS_* offline-guard vars
         wf = WORKFLOW_PATH.read_text(encoding="utf-8")
-        for var in ("BETTERLEAKS_VALIDATE: ''", "BETTERLEAKS_ANALYZE: ''", "BETTERLEAKS_CONFIG: ''", "BETTERLEAKS_CONFIG_TOML: ''", "BETTERLEAKS_IGNORE_FILE: ''"):
+        for var in ("BETTERLEAKS_VALIDATE: 'false'", "BETTERLEAKS_ANALYZE: 'false'", "BETTERLEAKS_CONFIG: ''", "BETTERLEAKS_CONFIG_TOML: ''", "BETTERLEAKS_IGNORE_FILE: ''"):
             self.assertIn(var, wf)
 
         # diff mode with C1..C2

@@ -347,8 +347,8 @@ jobs:
           SCAN_MODE: ${{ steps.scope.outputs.mode }}
           SECRETS_RANGE: ${{ steps.scope.outputs.secrets_range }}
           # Enforce strict offline posture: prevent env-driven provider validation/analysis
-          BETTERLEAKS_VALIDATE: ''
-          BETTERLEAKS_ANALYZE: ''
+          BETTERLEAKS_VALIDATE: 'false'
+          BETTERLEAKS_ANALYZE: 'false'
           BETTERLEAKS_CONFIG: ''
           BETTERLEAKS_CONFIG_TOML: ''
           BETTERLEAKS_IGNORE_FILE: ''
