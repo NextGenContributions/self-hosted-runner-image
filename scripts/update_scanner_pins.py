@@ -59,9 +59,9 @@ GH_TOOLS = {
         "ARM64": "trivy_{v}_Linux-ARM64.tar.gz"}),
     "OSV_SCANNER": ("google/osv-scanner", {
         "AMD64": "osv-scanner_linux_amd64", "ARM64": "osv-scanner_linux_arm64"}),
-    "GITLEAKS": ("gitleaks/gitleaks", {
-        "AMD64": "gitleaks_{v}_linux_x64.tar.gz",
-        "ARM64": "gitleaks_{v}_linux_arm64.tar.gz"}),
+    "BETTERLEAKS": ("betterleaks/betterleaks", {
+        "AMD64": "betterleaks_{v}_linux_x64.tar.gz",
+        "ARM64": "betterleaks_{v}_linux_arm64.tar.gz"}),
     "ZIZMOR": ("zizmorcore/zizmor", {
         "AMD64": "zizmor-x86_64-unknown-linux-gnu.tar.gz",
         "ARM64": "zizmor-aarch64-unknown-linux-gnu.tar.gz"}),

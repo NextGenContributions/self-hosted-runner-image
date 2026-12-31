@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -87,7 +88,14 @@ def get_missing_gate_bash_guard():
     return s[idx:]
 
 
+def get_secrets_run_block():
+    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    blocks = dict(extract_run_blocks(text))
+    return blocks["Secrets (betterleaks)"]
+
+
 SCOPE_PY, SUMMARY_PY, COMMENT_PY = get_embedded_scripts()
+SECRETS_RUN = get_secrets_run_block()
 MISSING_GATE_GUARD = get_missing_gate_bash_guard()
 
 
@@ -391,18 +399,90 @@ class TestMatrixA(unittest.TestCase):
             self.assertEqual(gate["total_count"], 2)
             self.assertEqual(gate["gated_count"], 2)
 
-    def test_gitleaks_ruff_lockfile_lint_and_secret_redaction(self):
+    def test_betterleaks_ruff_lockfile_lint_and_secret_redaction(self):
         with tempfile.TemporaryDirectory() as td:
             r = pathlib.Path(td)
-            secret = "ghp_secret1234567890"
-            write_text(r / "outcomes.txt", "gitleaks=1\nruff=1\nlockfile-lint=1\n")
-            write_json(r / "gitleaks.json", [{"RuleID": "github-pat", "Description": "GitHub PAT", "File": "cfg.py", "StartLine": 2, "Secret": secret, "Match": secret}])
+            s_val = "ghp_secretVAL1234567890"
+            s_full = "token = ghp_secretFULL1234567890"
+            s_fp = "fp_canary_0b2ec282abcdef1234567890abcdef"
+            s_msg = "commit msg secret ghp_CANARYMSG"
+            write_text(r / "outcomes.txt", "betterleaks=2\nruff=1\nlockfile-lint=1\n")
+            write_json(
+                r / "betterleaks.json",
+                {
+                    "schema_version": "1",
+                    "findings": [
+                        {
+                            "rule_id": "github-pat",
+                            "description": "Uncovered a GitHub Personal Access Token, potentially leading to unauthorized access.",
+                            "confidence": "high",
+                            "match": {"value": s_val, "full": s_full, "fingerprint": s_fp, "entropy": 5.1},
+                            "attributes": {"git.sha": "ea193740f89e729d0bc019f358c88182e9a11b9f", "git.message": s_msg},
+                            "location": {"path": "cfg.py", "start_line": 2},
+                        }
+                    ],
+                    "scan": {"state": "complete", "num_findings": 1},
+                },
+            )
             write_json(r / "ruff.json", [{"code": "S101", "message": "Use of assert", "filename": "t.py", "location": {"row": 3}}])
             write_text(r / "lockfile-lint.txt", "=== package-lock.json ===\nHost mismatch\n")
             md, gate = run_summary(r)
-            self.assertNotIn(secret, md)
+            gate_text = (r / "gate-result.json").read_text(encoding="utf-8")
+            for canary in (s_val, s_full, s_fp, s_msg):
+                self.assertNotIn(canary, md)
+                self.assertNotIn(canary, gate_text)
+            self.assertIn("[high · ea19374]", md)
             self.assertEqual(gate["total_count"], 3)
-            self.assertEqual(gate["gated_count"], 2)  # gitleaks + lockfile-lint; ruff warn-only
+            self.assertEqual(gate["gated_count"], 2)  # betterleaks + lockfile-lint; ruff warn-only
+            bl_findings = [f for f in gate["blocking_findings"] if f["tool"] == "betterleaks"]
+            self.assertEqual(len(bl_findings), 1)
+            self.assertEqual(bl_findings[0]["sev"], "UNRATED")
+
+    def test_betterleaks_incomplete_scan_and_missing_report_errors(self):
+        # Case 1: exit 1, valid JSON, findings=[], scan.state="incomplete" -> error_tools + should_fail
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_text(r / "outcomes.txt", "betterleaks=1\n")
+            write_json(r / "betterleaks.json", {"schema_version": "1", "findings": [], "scan": {"state": "incomplete"}})
+            md, gate = run_summary(r)
+            self.assertEqual(gate["error_tools"], ["betterleaks"])
+            self.assertTrue(gate["should_fail"])
+            self.assertIn("💥 error", md)
+
+        # Case 2: exit 1, missing report -> error_tools + should_fail
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_text(r / "outcomes.txt", "betterleaks=1\n")
+            _, gate = run_summary(r)
+            self.assertEqual(gate["error_tools"], ["betterleaks"])
+            self.assertTrue(gate["should_fail"])
+
+        # Case 3: exit 2, 1 finding, scan.state="complete" -> no error, gated=1
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_text(r / "outcomes.txt", "betterleaks=2\n")
+            write_json(
+                r / "betterleaks.json",
+                {
+                    "schema_version": "1",
+                    "findings": [{"rule_id": "github-pat", "description": "PAT", "confidence": "high", "location": {"path": "a.py", "start_line": 1}}],
+                    "scan": {"state": "complete", "num_findings": 1},
+                },
+            )
+            _, gate = run_summary(r)
+            self.assertEqual(gate["error_tools"], [])
+            self.assertTrue(gate["should_fail"])
+            self.assertEqual(gate["gated_count"], 1)
+
+        # Case 4: exit 0, 0 findings, scan.state="complete" -> pass
+        with tempfile.TemporaryDirectory() as td:
+            r = pathlib.Path(td)
+            write_text(r / "outcomes.txt", "betterleaks=0\n")
+            write_json(r / "betterleaks.json", {"schema_version": "1", "findings": [], "scan": {"state": "complete", "num_findings": 0}})
+            md, gate = run_summary(r)
+            self.assertEqual(gate["error_tools"], [])
+            self.assertFalse(gate["should_fail"])
+            self.assertIn("✅ pass", md)
 
 
 class TestMatrixB(unittest.TestCase):
@@ -410,7 +490,7 @@ class TestMatrixB(unittest.TestCase):
 
     def _make_mixed_fixture(self, td):
         r = pathlib.Path(td)
-        write_text(r / "outcomes.txt", "trivy=1\nbandit=1\nclamav=1\ngitleaks=1\nruff=1\nosv=1\n")
+        write_text(r / "outcomes.txt", "trivy=1\nbandit=1\nclamav=1\nbetterleaks=2\nruff=1\nosv=1\n")
         write_json(
             r / "trivy.json",
             {
@@ -435,7 +515,23 @@ class TestMatrixB(unittest.TestCase):
             },
         )
         write_text(r / "clamscan.txt", "bad.bin: Eicar FOUND\nInfected files: 1\n")
-        write_json(r / "gitleaks.json", [{"RuleID": "gl", "Description": "sec", "File": "s.txt", "StartLine": 1, "Secret": "TOPSECRET"}])
+        write_json(
+            r / "betterleaks.json",
+            {
+                "schema_version": "1",
+                "findings": [
+                    {
+                        "rule_id": "bl",
+                        "description": "sec",
+                        "confidence": "high",
+                        "match": {"value": "TOPSECRET", "full": "TOPSECRET", "fingerprint": "0" * 64},
+                        "attributes": {"git.sha": "1111111222222333333444444555555666666777"},
+                        "location": {"path": "s.txt", "start_line": 1},
+                    }
+                ],
+                "scan": {"state": "complete", "num_findings": 1},
+            },
+        )
         write_json(
             r / "ruff.json",
             [
@@ -461,7 +557,7 @@ class TestMatrixB(unittest.TestCase):
             ("B3 medium+default,+ruff", "medium", "default,+ruff", True, 7, False),
             ("B4 high+all", "high", "all", True, 6, False),
             ("B5 none+default", "none", "default", False, 0, True),
-            ("B6 none+gitleaks", "none", "gitleaks", True, 1, False),
+            ("B6 none+betterleaks", "none", "betterleaks", True, 1, False),
             ("B7 none+none", "none", "none", False, 0, True),
         ]
         for name, sev, unr, exp_fail, exp_gated, exp_adv in cases:
@@ -487,7 +583,7 @@ class TestMatrixB(unittest.TestCase):
             with self.subTest(fail_on_unrated=unr):
                 with tempfile.TemporaryDirectory() as td:
                     r = self._make_mixed_fixture(td)
-                    write_text(r / "outcomes.txt", "trivy=1\nbandit=1\nclamav=2\ngitleaks=1\nruff=1\nosv=1\n")
+                    write_text(r / "outcomes.txt", "trivy=1\nbandit=1\nclamav=2\nbetterleaks=2\nruff=1\nosv=1\n")
                     write_text(r / "clamscan.txt", "Scanning...\nKilled\n")
                     md, gate = run_summary(r, {"FAIL_ON_SEVERITY": "none", "FAIL_ON_UNRATED": unr})
                     self.assertFalse(gate["should_fail"])
@@ -500,29 +596,66 @@ class TestMatrixB(unittest.TestCase):
         # Gated tool crash -> should_fail=True
         with tempfile.TemporaryDirectory() as td:
             r = pathlib.Path(td)
-            write_text(r / "outcomes.txt", "gitleaks=2\n")
-            md, gate = run_summary(r, {"FAIL_ON_SEVERITY": "none", "FAIL_ON_UNRATED": "gitleaks"})
+            write_text(r / "outcomes.txt", "betterleaks=1\n")
+            md, gate = run_summary(r, {"FAIL_ON_SEVERITY": "none", "FAIL_ON_UNRATED": "betterleaks"})
             self.assertTrue(gate["should_fail"])
             self.assertFalse(gate["advisory"])
-            self.assertEqual(gate["error_tools"], ["gitleaks"])
+            self.assertEqual(gate["error_tools"], ["betterleaks"])
             self.assertIn("**error**", md)
 
         # Non-gated tool crash -> should_fail=False
         with tempfile.TemporaryDirectory() as td:
             r = pathlib.Path(td)
             write_text(r / "outcomes.txt", "trivy=2\n")
-            md, gate = run_summary(r, {"FAIL_ON_SEVERITY": "none", "FAIL_ON_UNRATED": "gitleaks"})
+            md, gate = run_summary(r, {"FAIL_ON_SEVERITY": "none", "FAIL_ON_UNRATED": "betterleaks"})
             self.assertFalse(gate["should_fail"])
             self.assertFalse(gate["advisory"])
             self.assertEqual(gate["error_tools"], ["trivy"])
             self.assertIn("0 (error)", md)
+
+    def test_fail_on_unrated_gitleaks_deprecated_alias(self):
+        # Scope step normalizes gitleaks and default,-gitleaks with deprecation warning
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            (repo / "a.txt").write_text("hi\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            for raw in ("gitleaks", "default,-gitleaks"):
+                with self.subTest(raw=raw):
+                    gh_out = repo / "gh_out.txt"
+                    gh_out.write_text("")
+                    env = os.environ.copy()
+                    env.update({
+                        "INPUT_SCAN_SCOPE": "full",
+                        "INPUT_FAIL_ON_SEVERITY": "high",
+                        "INPUT_FAIL_ON_UNRATED": raw,
+                        "INPUT_PROFILE": "lite",
+                        "EVENT_NAME": "push",
+                        "GITHUB_OUTPUT": str(gh_out),
+                    })
+                    res = subprocess.run([sys.executable, "-c", SCOPE_PY], cwd=repo, env=env, capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn("::warning::", res.stderr)
+                    self.assertIn("deprecated", res.stderr)
+                    self.assertIn("betterleaks", res.stderr)
+
+        # Summary step gates betterleaks when FAIL_ON_UNRATED="gitleaks"
+        with tempfile.TemporaryDirectory() as td:
+            r = self._make_mixed_fixture(td)
+            _, gate = run_summary(r, {"FAIL_ON_SEVERITY": "none", "FAIL_ON_UNRATED": "gitleaks"})
+            self.assertTrue(gate["should_fail"])
+            self.assertEqual(gate["gated_count"], 1)
+            self.assertEqual(gate["policy"]["fail_on_unrated"], ["betterleaks"])
 
     def test_missing_gate_result_bash_guard(self):
         cases = [
             ("none", "none", 0, "::warning::"),
             ("none", "default", 0, "::warning::"),
             ("NONE", "", 0, "::warning::"),
-            ("none", "gitleaks", 1, "::error::"),
+            ("none", "betterleaks", 1, "::error::"),
             ("high", "default", 1, "::error::"),
             ("critical", "none", 1, "::error::"),
         ]
@@ -607,7 +740,7 @@ class TestMatrixC(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(out["mode"], "diff")
             self.assertEqual(out["diff_base"], base_sha)
-            self.assertEqual(out["gitleaks_range"], f"{base_sha}..{feat_sha}")
+            self.assertEqual(out["secrets_range"], f"{base_sha}..{feat_sha}")
             self.assertEqual(out["link_sha"], feat_sha)
 
             # C2: pull_request + full -> full
@@ -625,14 +758,14 @@ class TestMatrixC(unittest.TestCase):
             res, out = self._run_scope(repo, {"EVENT_NAME": "push", "INPUT_SCAN_SCOPE": "diff", "PUSH_BEFORE": base_sha, "GITHUB_SHA_VAL": merge_sha})
             self.assertEqual(res.returncode, 0)
             self.assertEqual(out["mode"], "diff")
-            self.assertEqual(out["gitleaks_range"], f"{base_sha}..{merge_sha}")
+            self.assertEqual(out["secrets_range"], f"{base_sha}..{merge_sha}")
 
             # C5: push (before=0000..., feature branch) + diff -> merge-base(origin/main, HEAD)..HEAD
             subprocess.run(["git", "checkout", "feat"], cwd=repo, check=True, capture_output=True)
             res, out = self._run_scope(repo, {"EVENT_NAME": "push", "INPUT_SCAN_SCOPE": "diff", "PUSH_BEFORE": "0" * 40, "GITHUB_SHA_VAL": feat_sha, "REF_NAME": "feat"})
             self.assertEqual(res.returncode, 0)
             self.assertEqual(out["mode"], "diff")
-            self.assertEqual(out["gitleaks_range"], f"{base_sha}..{feat_sha}")
+            self.assertEqual(out["secrets_range"], f"{base_sha}..{feat_sha}")
 
             # C6: push (before=0000..., default branch) + diff -> full fallback
             subprocess.run(["git", "checkout", "main"], cwd=repo, check=True, capture_output=True)
@@ -658,7 +791,7 @@ class TestMatrixC(unittest.TestCase):
             res, out = self._run_scope(repo, {"EVENT_NAME": "workflow_dispatch", "INPUT_SCAN_SCOPE": "diff", "REF_NAME": "feat"})
             self.assertEqual(res.returncode, 0)
             self.assertEqual(out["mode"], "diff")
-            self.assertEqual(out["gitleaks_range"], f"{base_sha}..{feat_sha}")
+            self.assertEqual(out["secrets_range"], f"{base_sha}..{feat_sha}")
 
             # C10: invalid scan-scope -> exit 1
             res, _ = self._run_scope(repo, {"EVENT_NAME": "push", "INPUT_SCAN_SCOPE": "banana"})
@@ -778,7 +911,7 @@ sys.exit(int(resp.get("rc", 0)))
             write_text(
                 r / "outcomes.txt",
                 "\n".join([
-                    "bandit=1", "gitleaks=1", "trivy=1", "osv=1", "cargo-audit=1",
+                    "bandit=1", "betterleaks=2", "trivy=1", "osv=1", "cargo-audit=1",
                     "npm-audit=1", "zizmor=1", "gosec=1", "govulncheck=3",
                     "clamav=1", "opengrep=1", "ruff=1",
                 ]) + "\n",
@@ -806,8 +939,28 @@ sys.exit(int(resp.get("rc", 0)))
                 },
             )
             write_json(
-                r / "gitleaks.json",
-                [{"RuleID": "github-pat", "Description": "GitHub Personal Access Token", "File": "cfg.py", "StartLine": 12, "Secret": "ghp_CANARYSECRET123456", "Match": "ghp_CANARYSECRET123456"}],
+                r / "betterleaks.json",
+                {
+                    "schema_version": "1",
+                    "findings": [
+                        {
+                            "rule_id": "github-pat",
+                            "description": "Uncovered a GitHub Personal Access Token, potentially leading to unauthorized repository access and sensitive content exposure.",
+                            "confidence": "high",
+                            "match": {
+                                "value": "ghp_CANARYVALUE123456",
+                                "full": "token=ghp_CANARYFULL123456",
+                                "fingerprint": "canary_fp_0123456789abcdef0123456789abcdef",
+                            },
+                            "attributes": {
+                                "git.sha": "ea193740f89e729d0bc019f358c88182e9a11b9f",
+                                "git.message": "ghp_CANARYMSG123456",
+                            },
+                            "location": {"path": "cfg.py", "start_line": 12},
+                        }
+                    ],
+                    "scan": {"state": "complete", "num_findings": 1},
+                },
             )
             write_json(
                 r / "trivy.json",
@@ -969,9 +1122,18 @@ sys.exit(int(resp.get("rc", 0)))
                 self.assertIn(needle, body, f"Missing '{needle}' in comment body:\n{body}")
 
             # Secret-safety assertions
-            for canary in ("ghp_CANARYSECRET123456", "AKIAIOSFODNN7CANARY", "TOP_SECRET_LINE"):
+            for canary in (
+                "ghp_CANARYVALUE123456",
+                "ghp_CANARYFULL123456",
+                "canary_fp_0123456789abcdef0123456789abcdef",
+                "ghp_CANARYMSG123456",
+                "AKIAIOSFODNN7CANARY",
+                "TOP_SECRET_LINE",
+            ):
                 self.assertNotIn(canary, gate_text)
                 self.assertNotIn(canary, body)
+            self.assertIn("[high · ea19374]", body)
+            self.assertIn("betterleaks", body)
 
     def test_scanner_error_only_comment(self):
         with tempfile.TemporaryDirectory() as td:
@@ -986,7 +1148,7 @@ sys.exit(int(resp.get("rc", 0)))
                     "total_count": 0,
                     "error_tools": ["clamav"],
                     "summary": "scanner errors: clamav",
-                    "policy": {"fail_on_severity": "high", "fail_on_unrated": ["gitleaks"]},
+                    "policy": {"fail_on_severity": "high", "fail_on_unrated": ["betterleaks"]},
                     "scope": {"mode": "diff", "event": "pull_request", "diff_base": "aaa1111", "diff_head": "bbb2222", "changed_count": 2, "link_sha": "bbb2222"},
                     "blocking_findings": [],
                 },
@@ -1060,7 +1222,7 @@ sys.exit(int(resp.get("rc", 0)))
             "total_count": 1,
             "error_tools": [],
             "summary": "1 blocking finding",
-            "policy": {"fail_on_severity": "high", "fail_on_unrated": ["gitleaks"]},
+            "policy": {"fail_on_severity": "high", "fail_on_unrated": ["betterleaks"]},
             "scope": {"mode": "diff", "event": "pull_request", "diff_base": "aaa1111", "diff_head": sha, "changed_count": 1, "link_sha": sha},
             "blocking_findings": [
                 {"tool": "bandit", "id": "B602", "sev": "HIGH", "score": None, "source": "", "loc": "a.py:1", "msg": "shell", "pkg": "", "fix": "", "url": "", "kind": ""}
@@ -1181,6 +1343,279 @@ sys.exit(int(resp.get("rc", 0)))
             self.assertEqual(res.returncode, 0, res.stderr)
             calls = json.loads(log_path.read_text(encoding="utf-8"))
             self.assertEqual(len(calls), 3)  # GET(502), GET(200), POST(200)
+
+
+class TestMatrixE(unittest.TestCase):
+    """Secrets step bash rendering, config/ignore compat ladder, real-binary smoke & grep guards."""
+
+    def _init_repo(self, td):
+        repo = pathlib.Path(td)
+        def git(*args):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        git("init", "-b", "main")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "Test")
+        (repo / "a.txt").write_text("clean\n")
+        git("add", ".")
+        git("commit", "-m", "c1")
+        c1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        (repo / "b.txt").write_text("clean2\n")
+        git("add", ".")
+        git("commit", "-m", "c2")
+        c2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        return repo, c1, c2
+
+    def _make_mock_betterleaks(self, td, check_rc=0, scan_rc=0, fail_check_substr=None):
+        bin_dir = pathlib.Path(td) / "_mock_bin"
+        bin_dir.mkdir(exist_ok=True)
+        log_path = pathlib.Path(td) / "_bl_calls.json"
+        snap_dir = pathlib.Path(td) / "_bl_snaps"
+        snap_dir.mkdir(exist_ok=True)
+        shim = bin_dir / "betterleaks"
+        shim.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, shutil, sys\n"
+            f"LOG = pathlib.Path({str(log_path)!r})\n"
+            f"SNAP = pathlib.Path({str(snap_dir)!r})\n"
+            f"CHECK_RC = {check_rc!r}\n"
+            f"SCAN_RC = {scan_rc!r}\n"
+            f"FAIL_SUB = {fail_check_substr!r}\n"
+            "args = sys.argv[1:]\n"
+            "calls = json.loads(LOG.read_text()) if LOG.exists() else []\n"
+            "calls.append(args)\n"
+            "LOG.write_text(json.dumps(calls))\n"
+            "if len(args) >= 2 and args[0] == 'config' and args[1] == 'check':\n"
+            "    cfg = args[2] if len(args) > 2 else ''\n"
+            "    if cfg and pathlib.Path(cfg).is_file():\n"
+            "        shutil.copy2(cfg, SNAP / f'call_{len(calls)}.toml')\n"
+            "    if FAIL_SUB and FAIL_SUB in cfg:\n"
+            "        sys.stderr.write('simulated config error\\n')\n"
+            "        sys.exit(1)\n"
+            "    if CHECK_RC != 0:\n"
+            "        sys.stderr.write('simulated check failure\\n')\n"
+            "    sys.exit(CHECK_RC)\n"
+            "sys.exit(SCAN_RC)\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+        return bin_dir, log_path, snap_dir
+
+    def _run_secrets(self, repo, bin_dir, env_overrides=None, include_system_path=True):
+        env = os.environ.copy()
+        if bin_dir is None:
+            # Strip any real betterleaks from PATH
+            parts = [p for p in env.get("PATH", "").split(os.pathsep) if not (pathlib.Path(p) / "betterleaks").exists()]
+            env["PATH"] = os.pathsep.join(parts)
+        else:
+            env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}" if include_system_path else str(bin_dir)
+        env.update({"SCAN_MODE": "full", "SECRETS_RANGE": ""})
+        if env_overrides:
+            env.update(env_overrides)
+        res = subprocess.run(["bash", "-c", SECRETS_RUN], cwd=repo, env=env, capture_output=True, text=True)
+        outcomes = (repo / "reports" / "outcomes.txt").read_text(encoding="utf-8") if (repo / "reports" / "outcomes.txt").exists() else ""
+        return res, outcomes
+
+    def test_revision_scoping_and_offline_env(self):
+        # Verify YAML env block clears BETTERLEAKS_* offline-guard vars
+        wf = WORKFLOW_PATH.read_text(encoding="utf-8")
+        for var in ("BETTERLEAKS_VALIDATE: ''", "BETTERLEAKS_ANALYZE: ''", "BETTERLEAKS_CONFIG: ''", "BETTERLEAKS_CONFIG_TOML: ''", "BETTERLEAKS_IGNORE_FILE: ''"):
+            self.assertIn(var, wf)
+
+        # diff mode with C1..C2
+        with tempfile.TemporaryDirectory() as td:
+            repo, c1, c2 = self._init_repo(td)
+            bin_dir, log_path, _ = self._make_mock_betterleaks(td, scan_rc=2)
+            res, out = self._run_secrets(repo, bin_dir, {"SCAN_MODE": "diff", "SECRETS_RANGE": f"{c1}..{c2}"})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("betterleaks=2", out)
+            calls = json.loads(log_path.read_text())
+            self.assertEqual(calls[-1], ["git", ".", f"--revision={c1}..{c2}", "--redact", "-s", "--exit-code", "2", "-o", "reports/betterleaks.json"])
+
+        # diff mode with empty range C1..C1 -> skipped:no-targets
+        with tempfile.TemporaryDirectory() as td:
+            repo, c1, _ = self._init_repo(td)
+            bin_dir, log_path, _ = self._make_mock_betterleaks(td)
+            res, out = self._run_secrets(repo, bin_dir, {"SCAN_MODE": "diff", "SECRETS_RANGE": f"{c1}..{c1}"})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("betterleaks=skipped:no-targets", out)
+            self.assertFalse(log_path.exists())
+
+        # full mode -> --revision=HEAD
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            bin_dir, log_path, _ = self._make_mock_betterleaks(td, scan_rc=0)
+            res, out = self._run_secrets(repo, bin_dir, {"SCAN_MODE": "full", "SECRETS_RANGE": ""})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("betterleaks=0", out)
+            calls = json.loads(log_path.read_text())
+            self.assertIn("--revision=HEAD", calls[-1])
+
+        # diff mode with empty SECRETS_RANGE -> falls back to --revision=HEAD
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            bin_dir, log_path, _ = self._make_mock_betterleaks(td)
+            res, out = self._run_secrets(repo, bin_dir, {"SCAN_MODE": "diff", "SECRETS_RANGE": ""})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = json.loads(log_path.read_text())
+            self.assertIn("--revision=HEAD", calls[-1])
+
+        # missing binary -> skipped:no-binary
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            res, out = self._run_secrets(repo, None)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("betterleaks=skipped:no-binary", out)
+
+    def test_config_and_ignore_compat_ladder(self):
+        # 1a: valid .betterleaks.toml -> -c .betterleaks.toml, no warning
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            (repo / ".betterleaks.toml").write_text("[extend]\nuseDefault = true\n")
+            bin_dir, log_path, _ = self._make_mock_betterleaks(td, check_rc=0)
+            res, _ = self._run_secrets(repo, bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("::warning::", res.stderr)
+            calls = json.loads(log_path.read_text())
+            self.assertIn("-c", calls[-1])
+            self.assertIn(".betterleaks.toml", calls[-1])
+
+        # 1b: invalid .betterleaks.toml -> omit -c, emit warning
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            (repo / ".betterleaks.toml").write_text("bad = true\n")
+            bin_dir, log_path, _ = self._make_mock_betterleaks(td, check_rc=1)
+            res, _ = self._run_secrets(repo, bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("::warning::Betterleaks config '.betterleaks.toml' failed validation", res.stderr)
+            calls = json.loads(log_path.read_text())
+            self.assertNotIn("-c", calls[-1])
+
+        # Both .betterleaks.toml and .gitleaks.toml -> prefers native + warning
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            (repo / ".betterleaks.toml").write_text("[extend]\nuseDefault = true\n")
+            (repo / ".gitleaks.toml").write_text("[allowlist]\npaths = ['foo']\n")
+            bin_dir, log_path, _ = self._make_mock_betterleaks(td, check_rc=0)
+            res, _ = self._run_secrets(repo, bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Both '.betterleaks.toml' and '.gitleaks.toml' exist", res.stderr)
+            calls = json.loads(log_path.read_text())
+            self.assertIn(".betterleaks.toml", calls[-1])
+
+        # 2a: valid .gitleaks.toml -> pass-through + warning
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            (repo / ".gitleaks.toml").write_text("[extend]\nuseDefault = true\n")
+            bin_dir, log_path, _ = self._make_mock_betterleaks(td, check_rc=0)
+            res, _ = self._run_secrets(repo, bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Found '.gitleaks.toml' (valid under Betterleaks)", res.stderr)
+            calls = json.loads(log_path.read_text())
+            self.assertIn(".gitleaks.toml", calls[-1])
+
+        # 2b: legacy .gitleaks.toml -> translated to /tmp/betterleaks-compat.toml, prefilter/filter BEFORE [extend]
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            (repo / ".gitleaks.toml").write_text(
+                '[allowlist]\npaths = ["fixtures/.*"]\nregexes = ["FAKE_.*"]\nstopwords = ["example"]\n\n'
+                '[[allowlists]]\ncondition = "AND"\ncommits = ["' + "a" * 40 + '"]\nregexTarget = "line"\nregexes = ["TEST"]\n\n'
+                '[[rules]]\nid = "custom-tok"\ndescription = "Custom token"\nregex = "TOK_[A-Z0-9]{10}"\nentropy = 3.5\nsecretGroup = 1\n'
+            )
+            bin_dir, log_path, snap_dir = self._make_mock_betterleaks(td, fail_check_substr=".gitleaks.toml")
+            res, _ = self._run_secrets(repo, bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Translated legacy '.gitleaks.toml' for Betterleaks compatibility", res.stderr)
+            calls = json.loads(log_path.read_text())
+            self.assertIn("/tmp/betterleaks-compat.toml", calls[-1])
+            snaps = sorted(snap_dir.glob("*.toml"))
+            self.assertTrue(snaps)
+            generated = snaps[-1].read_text(encoding="utf-8")
+            self.assertLess(generated.index("prefilter ="), generated.index("[extend]"))
+            self.assertLess(generated.index("filter ="), generated.index("[extend]"))
+            self.assertIn("valueGroup = 1", generated)
+            self.assertIn('entropy(finding[\\"secret\\"]) <= 3.5', generated)
+
+        # 2c: broken .gitleaks.toml -> warning + omit -c
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            (repo / ".gitleaks.toml").write_text("[allowlist\nbroken toml")
+            bin_dir, log_path, _ = self._make_mock_betterleaks(td, fail_check_substr=".gitleaks.toml")
+            res, _ = self._run_secrets(repo, bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Could not translate '.gitleaks.toml' for Betterleaks", res.stderr)
+            calls = json.loads(log_path.read_text())
+            self.assertNotIn("-c", calls[-1])
+
+        # I-1: .betterleaksignore -> --ignore-file=.betterleaksignore
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            (repo / ".betterleaksignore").write_text("a" * 64 + "\n")
+            bin_dir, log_path, _ = self._make_mock_betterleaks(td)
+            res, _ = self._run_secrets(repo, bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("::warning::", res.stderr)
+            calls = json.loads(log_path.read_text())
+            self.assertIn("--ignore-file=.betterleaksignore", calls[-1])
+
+        # I-2a: .gitleaksignore with 4-part commit-pinned + 1 invalid 3-part entry
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            sha = "b" * 40
+            (repo / ".gitleaksignore").write_text(f"{sha}:src/a.py:github-pat:10\nsrc/b.py:github-pat:5\n")
+            bin_dir, log_path, snap_dir = self._make_mock_betterleaks(td)
+            res, _ = self._run_secrets(repo, bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("translated 1 commit-pinned entries", res.stderr)
+            self.assertIn("1 unpinned/invalid entries skipped", res.stderr)
+            snaps = sorted(snap_dir.glob("*.toml"))
+            self.assertTrue(snaps)
+            generated = snaps[-1].read_text(encoding="utf-8")
+            self.assertIn(sha, generated)
+            self.assertIn("src/a.py", generated)
+            self.assertNotIn("src/b.py", generated)
+
+        # I-2b: .gitleaksignore with only 3-part entry -> skipped with warning
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = self._init_repo(td)
+            (repo / ".gitleaksignore").write_text("src/b.py:github-pat:5\n")
+            bin_dir, log_path, _ = self._make_mock_betterleaks(td)
+            res, _ = self._run_secrets(repo, bin_dir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Legacy '.gitleaksignore' could not be applied", res.stderr)
+            calls = json.loads(log_path.read_text())
+            self.assertNotIn("-c", calls[-1])
+
+    @unittest.skipUnless(shutil.which("betterleaks"), "betterleaks binary not on PATH")
+    def test_real_binary_compat_smoke(self):
+        fake_pat = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            def git(*args):
+                subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+            git("init", "-b", "main")
+            git("config", "user.email", "t@example.com")
+            git("config", "user.name", "Test")
+            (repo / "fixtures").mkdir()
+            (repo / "fixtures" / "sample.txt").write_text(f"tok = {fake_pat}\n")
+            (repo / ".gitleaks.toml").write_text('[allowlist]\npaths = ["fixtures/.*"]\n')
+            git("add", ".")
+            git("commit", "-m", "add fixture")
+            env = os.environ.copy()
+            env.update({"SCAN_MODE": "full", "SECRETS_RANGE": ""})
+            res = subprocess.run(["bash", "-c", SECRETS_RUN], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("betterleaks=0", (repo / "reports" / "outcomes.txt").read_text())
+            data = json.loads((repo / "reports" / "betterleaks.json").read_text())
+            self.assertEqual(data["scan"]["state"], "complete")
+            self.assertEqual(data["findings"], [])
+
+    def test_no_gitleaks_binary_references_remain(self):
+        for rel_path in ("Dockerfile", "scripts/update_scanner_pins.py", ".github/workflows/docker-publish.yml"):
+            text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertNotIn("gitleaks", text.lower(), f"Unexpected gitleaks reference in {rel_path}")
+        wf = WORKFLOW_PATH.read_text(encoding="utf-8")
+        for forbidden in ("gitleaks detect", "command -v gitleaks", "gitleaks.json", "GITLEAKS_RANGE", "gitleaks_range", "id: gitleaks", "Secrets (gitleaks)"):
+            self.assertNotIn(forbidden, wf, f"Forbidden legacy reference '{forbidden}' in security-scan.yml")
 
 
 if __name__ == "__main__":

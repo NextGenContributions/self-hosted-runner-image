@@ -18,7 +18,7 @@ on:
         type: string
         default: 'self-hosted'
       profile:
-        description: 'lite = fast checks (gitleaks, zizmor, opengrep, language scanners); full = adds Trivy/OSV/npm-audit/ClamAV. (Deprecated alias: pr -> lite.)'
+        description: 'lite = fast checks (betterleaks, zizmor, opengrep, language scanners); full = adds Trivy/OSV/npm-audit/ClamAV. (Deprecated alias: pr -> lite.)'
         type: string
         default: 'lite'
       scan-scope:
@@ -56,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0  # gitleaks scans full history and diff mode needs merge-base
+          fetch-depth: 0  # betterleaks scans full history and diff mode needs merge-base
 
       - name: Resolve scan scope & validate inputs
         id: scope
@@ -81,11 +81,12 @@ jobs:
           import json, os, pathlib, subprocess, sys
 
           ALL_TOOLS = {
-              "gitleaks", "zizmor", "opengrep", "trivy", "osv", "bandit", "ruff",
+              "betterleaks", "zizmor", "opengrep", "trivy", "osv", "bandit", "ruff",
               "gosec", "govulncheck", "cargo-audit", "cargo-deny", "lockfile-lint",
               "npm-audit", "clamav",
           }
-          DEFAULT_UNRATED = {"gitleaks", "govulncheck", "lockfile-lint", "cargo-deny"}
+          DEFAULT_UNRATED = {"betterleaks", "govulncheck", "lockfile-lint", "cargo-deny"}
+          DEPRECATED_TOOL_ALIASES = {"gitleaks": "betterleaks"}
           VALID_SCOPES = {"auto", "diff", "full"}
           VALID_SEVS = {"critical", "high", "medium", "low", "info", "all", "none"}
           DIFF_FILE_CAP = 500
@@ -130,13 +131,24 @@ jobs:
               tokens = [t.strip() for t in val.split(",") if t.strip()]
               if not tokens:
                   die("Invalid fail-on-unrated value: empty CSV")
+              norm_tokens = []
+              warned_aliases = set()
               for tok in tokens:
                   if tok == "default":
+                      norm_tokens.append("default")
                       continue
-                  name = tok[1:] if tok[0] in ("+", "-") else tok
+                  prefix = tok[0] if tok[0] in ("+", "-") else ""
+                  name = tok[1:] if prefix else tok
+                  if name in DEPRECATED_TOOL_ALIASES:
+                      canon = DEPRECATED_TOOL_ALIASES[name]
+                      if name not in warned_aliases:
+                          warn(f"tool ID '{name}' in fail-on-unrated is deprecated; normalized to '{canon}'. Update caller workflow to use '{canon}'.")
+                          warned_aliases.add(name)
+                      name = canon
                   if name not in ALL_TOOLS:
                       die(f"Invalid tool ID '{name}' in fail-on-unrated '{raw}'. Valid IDs: {', '.join(sorted(ALL_TOOLS))}")
-              return val
+                  norm_tokens.append(f"{prefix}{name}")
+              return ",".join(norm_tokens)
 
           # 1. Validate inputs
           requested = (os.environ.get("INPUT_SCAN_SCOPE") or "").strip().lower() or "auto"
@@ -182,7 +194,7 @@ jobs:
           file_mode = mode
           diff_base = ""
           diff_head = ""
-          gitleaks_range = ""
+          secrets_range = ""
           fallback_reason = ""
           changed_files = []
 
@@ -195,7 +207,7 @@ jobs:
                       # Standard refs/pull/<N>/merge checkout
                       diff_base = p1
                       diff_head = head_sha
-                      gitleaks_range = f"{p1}..{p2}"
+                      secrets_range = f"{p1}..{p2}"
                   elif pr_base and pr_head:
                       if not has_commit(pr_base):
                           git("fetch", "--no-tags", "origin", pr_base)
@@ -205,7 +217,7 @@ jobs:
                       if mb:
                           diff_base = mb
                           diff_head = pr_head
-                          gitleaks_range = f"{mb}..{pr_head}"
+                          secrets_range = f"{mb}..{pr_head}"
                       else:
                           mode = "full"
                           file_mode = "full"
@@ -221,7 +233,7 @@ jobs:
                   if has_commit(push_before) and github_sha and has_commit(github_sha):
                       diff_base = push_before
                       diff_head = github_sha
-                      gitleaks_range = f"{push_before}..{github_sha}"
+                      secrets_range = f"{push_before}..{github_sha}"
                   elif ref_name and ref_name != default_branch:
                       base_ref = f"origin/{default_branch}"
                       head_sha = rev_parse("HEAD")
@@ -229,7 +241,7 @@ jobs:
                       if mb and mb != head_sha:
                           diff_base = mb
                           diff_head = head_sha
-                          gitleaks_range = f"{mb}..{head_sha}"
+                          secrets_range = f"{mb}..{head_sha}"
                       else:
                           mode = "full"
                           file_mode = "full"
@@ -255,7 +267,7 @@ jobs:
                       if mb and mb != head_sha:
                           diff_base = mb
                           diff_head = head_sha
-                          gitleaks_range = f"{mb}..{head_sha}"
+                          secrets_range = f"{mb}..{head_sha}"
                       else:
                           mode = "full"
                           file_mode = "full"
@@ -270,7 +282,7 @@ jobs:
               elif event == "merge_group" and mg_base and mg_head and has_commit(mg_base) and has_commit(mg_head):
                   diff_base = mg_base
                   diff_head = mg_head
-                  gitleaks_range = f"{mg_base}..{mg_head}"
+                  secrets_range = f"{mg_base}..{mg_head}"
 
               else:
                   mode = "full"
@@ -312,7 +324,7 @@ jobs:
               "fallback_reason": fallback_reason,
               "diff_base": diff_base,
               "diff_head": diff_head,
-              "gitleaks_range": gitleaks_range,
+              "secrets_range": secrets_range,
               "changed_count": len(changed_files),
               "link_sha": link_sha,
               "fail_on_severity": sev,
@@ -323,36 +335,371 @@ jobs:
           gh_out = os.environ.get("GITHUB_OUTPUT")
           if gh_out:
               with open(gh_out, "a", encoding="utf-8") as f:
-                  for k in ("mode", "file_mode", "requested", "fallback_reason", "diff_base", "diff_head", "gitleaks_range", "link_sha", "profile"):
+                  for k in ("mode", "file_mode", "requested", "fallback_reason", "diff_base", "diff_head", "secrets_range", "link_sha", "profile"):
                       val = str(scope_info[k]).replace("\n", " ")
                       f.write(f"{k}={val}\n")
                   f.write(f"changed_count={len(changed_files)}\n")
           PYEOF
 
-      - name: Secrets (gitleaks)
-        id: gitleaks
+      - name: Secrets (betterleaks)
+        id: betterleaks
         env:
           SCAN_MODE: ${{ steps.scope.outputs.mode }}
-          GITLEAKS_RANGE: ${{ steps.scope.outputs.gitleaks_range }}
+          SECRETS_RANGE: ${{ steps.scope.outputs.secrets_range }}
+          # Enforce strict offline posture: prevent env-driven provider validation/analysis
+          BETTERLEAKS_VALIDATE: ''
+          BETTERLEAKS_ANALYZE: ''
+          BETTERLEAKS_CONFIG: ''
+          BETTERLEAKS_CONFIG_TOML: ''
+          BETTERLEAKS_IGNORE_FILE: ''
         run: |
           mkdir -p reports
-          if ! command -v gitleaks >/dev/null; then echo "gitleaks=skipped:no-binary" >> reports/outcomes.txt; exit 0; fi
-          if [ "$SCAN_MODE" = "diff" ] && [ -n "$GITLEAKS_RANGE" ]; then
-            commit_count=$(git rev-list --count "$GITLEAKS_RANGE" 2>/dev/null || echo 0)
+          trap 'rm -f /tmp/betterleaks-compat.toml /tmp/betterleaks-compat.ignore' EXIT
+          if ! command -v betterleaks >/dev/null; then
+            echo "betterleaks=skipped:no-binary" >> reports/outcomes.txt
+            exit 0
+          fi
+          if [ "$SCAN_MODE" = "diff" ] && [ -n "$SECRETS_RANGE" ]; then
+            commit_count=$(git rev-list --count "$SECRETS_RANGE" 2>/dev/null || echo 0)
             if [ "$commit_count" -eq 0 ]; then
-              echo "gitleaks=skipped:no-targets" >> reports/outcomes.txt
+              echo "betterleaks=skipped:no-targets" >> reports/outcomes.txt
               exit 0
             fi
-            ec=0
-            gitleaks detect --log-opts="$GITLEAKS_RANGE" --redact \
-              --report-format json --report-path reports/gitleaks.json --exit-code 1 || ec=$?
-            echo "gitleaks=$ec" >> reports/outcomes.txt
+            rev_arg="$SECRETS_RANGE"
           else
-            ec=0
-            gitleaks detect --source . --redact \
-              --report-format json --report-path reports/gitleaks.json --exit-code 1 || ec=$?
-            echo "gitleaks=$ec" >> reports/outcomes.txt
+            if ! git rev-parse --verify --quiet "HEAD^{commit}" >/dev/null; then
+              echo "betterleaks=skipped:no-targets" >> reports/outcomes.txt
+              exit 0
+            fi
+            rev_arg="HEAD"
           fi
+          mapfile -d '' compat_args < <(python3 - <<'PYEOF'
+          import json, os, pathlib, re, subprocess, sys, tomllib
+
+          COMPAT_TOML = pathlib.Path("/tmp/betterleaks-compat.toml")
+          COMPAT_IGNORE = pathlib.Path("/tmp/betterleaks-compat.ignore")
+          RE2_UNSUPPORTED = re.compile(r"\(\?=|\(\?!|\(\?<=|\(\?<!|\\[1-9]")
+          SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+          SHA64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+          def warn(msg):
+              print(f"::warning::{msg}", file=sys.stderr)
+
+          def check_config(path):
+              r = subprocess.run(
+                  ["betterleaks", "config", "check", str(path)],
+                  capture_output=True, text=True,
+              )
+              if r.returncode == 0:
+                  return True, ""
+              err = (r.stderr or r.stdout or "unknown error").strip().splitlines()
+              short = err[-1][:180] if err else "unknown error"
+              return False, short
+
+          def toml_str(s):
+              return json.dumps(str(s))
+
+          def expr_str_list(items):
+              return "[" + ", ".join(json.dumps(str(x)) for x in items) + "]"
+
+          def filter_re2(regexes, label):
+              kept = []
+              for rx in regexes:
+                  if not isinstance(rx, str):
+                      continue
+                  if RE2_UNSUPPORTED.search(rx):
+                      warn(f"Skipping RE2-incompatible regex in legacy '{label}': {rx[:80]}")
+                      continue
+                  kept.append(rx)
+              return kept
+
+          def translate_allowlist_block(al, label):
+              if not isinstance(al, dict):
+                  return [], []
+              cond = str(al.get("condition") or "OR").strip().upper()
+              if cond not in ("OR", "AND"):
+                  cond = "OR"
+              prefilter_parts = []
+              filter_parts = []
+              al_preds = []
+
+              paths = [p for p in (al.get("paths") or []) if isinstance(p, str)]
+              paths = filter_re2(paths, f"{label}.paths")
+              if paths:
+                  p_expr = f'matchesAny(attributes["path"], {expr_str_list(paths)})'
+                  if cond == "OR":
+                      prefilter_parts.append(p_expr)
+                  else:
+                      al_preds.append(p_expr)
+
+              commits = [c for c in (al.get("commits") or []) if isinstance(c, str)]
+              if commits:
+                  al_preds.append(f'attributes["git.sha"] in {expr_str_list(commits)}')
+
+              regexes = [r for r in (al.get("regexes") or []) if isinstance(r, str)]
+              regexes = filter_re2(regexes, f"{label}.regexes")
+              if regexes:
+                  target_raw = str(al.get("regexTarget") or "").strip().lower()
+                  if target_raw in ("", "secret"):
+                      target = 'finding["secret"]'
+                  elif target_raw == "match":
+                      target = 'finding["match"]'
+                  elif target_raw == "line":
+                      target = 'finding["line"]'
+                  else:
+                      target = 'finding["secret"]'
+                  al_preds.append(f'matchesAny({target}, {expr_str_list(regexes)})')
+
+              stopwords = [str(w).lower() for w in (al.get("stopwords") or []) if isinstance(w, str)]
+              if stopwords:
+                  al_preds.append(f'containsAny(lower(finding["secret"]), {expr_str_list(stopwords)})')
+
+              if al_preds:
+                  if cond == "AND" and len(al_preds) > 1:
+                      filter_parts.append("(" + " && ".join(al_preds) + ")")
+                  elif cond == "AND":
+                      filter_parts.append(al_preds[0])
+                  else:
+                      filter_parts.extend(al_preds)
+              elif cond == "AND" and paths:
+                  pass
+              return prefilter_parts, filter_parts
+
+          def render_toml(prefilter_expr, filter_expr, extend_dict, rules_list):
+              lines = []
+              if prefilter_expr:
+                  lines.append(f"prefilter = {toml_str(prefilter_expr)}")
+              if filter_expr:
+                  lines.append(f"filter = {toml_str(filter_expr)}")
+              if extend_dict:
+                  lines.append("[extend]")
+                  if "useDefault" in extend_dict:
+                      lines.append(f"useDefault = {'true' if extend_dict['useDefault'] else 'false'}")
+                  if "path" in extend_dict:
+                      lines.append(f"path = {toml_str(extend_dict['path'])}")
+                  if extend_dict.get("disabledRules"):
+                      dr = ", ".join(toml_str(x) for x in extend_dict["disabledRules"])
+                      lines.append(f"disabledRules = [{dr}]")
+              for rule in rules_list:
+                  lines.append("")
+                  lines.append("[[rules]]")
+                  for k, v in rule.items():
+                      if isinstance(v, bool):
+                          lines.append(f"{k} = {'true' if v else 'false'}")
+                      elif isinstance(v, (int, float)):
+                          lines.append(f"{k} = {v}")
+                      elif isinstance(v, list):
+                          arr = ", ".join(toml_str(x) for x in v)
+                          lines.append(f"{k} = [{arr}]")
+                      else:
+                          lines.append(f"{k} = {toml_str(v)}")
+              return "\n".join(lines) + "\n"
+
+          def translate_gitleaks_toml(path):
+              data = tomllib.loads(path.read_text(encoding="utf-8"))
+              summary_parts = []
+              extend_in = data.get("extend") or {}
+              if not isinstance(extend_in, dict):
+                  raise ValueError("invalid [extend] table")
+              if extend_in.get("path"):
+                  raise ValueError("extend.path is not supported for translation")
+
+              rules_in = data.get("rules") or []
+              if "useDefault" in extend_in:
+                  use_default = bool(extend_in["useDefault"])
+              else:
+                  use_default = True
+              if not use_default and not rules_in:
+                  raise ValueError("useDefault=false with no translatable rules")
+
+              extend_out = {"useDefault": use_default}
+              dis = extend_in.get("disabledRules")
+              if isinstance(dis, list) and dis:
+                  extend_out["disabledRules"] = [str(x) for x in dis if isinstance(x, str)]
+                  summary_parts.append(f"disabledRules={len(extend_out['disabledRules'])}")
+
+              pre_parts = []
+              flt_parts = []
+              al_blocks = []
+              if isinstance(data.get("allowlist"), dict):
+                  al_blocks.append(("allowlist", data["allowlist"]))
+              if isinstance(data.get("allowlists"), list):
+                  for idx, blk in enumerate(data["allowlists"]):
+                      if isinstance(blk, dict):
+                          al_blocks.append((f"allowlists[{idx}]", blk))
+              for lbl, blk in al_blocks:
+                  p_exprs, f_exprs = translate_allowlist_block(blk, lbl)
+                  pre_parts.extend(p_exprs)
+                  flt_parts.extend(f_exprs)
+              if al_blocks:
+                  summary_parts.append(f"allowlists={len(al_blocks)}")
+
+              rules_out = []
+              ALLOWED_RULE_KEYS = {"id", "description", "regex", "keywords", "path", "tags", "confidence"}
+              for r_idx, r in enumerate(rules_in):
+                  if not isinstance(r, dict):
+                      continue
+                  nr = {}
+                  r_flts = []
+                  for k, v in r.items():
+                      if k in ALLOWED_RULE_KEYS:
+                          nr[k] = v
+                      elif k == "secretGroup" and isinstance(v, int) and not isinstance(v, bool):
+                          nr["valueGroup"] = v
+                      elif k == "entropy" and isinstance(v, (int, float)) and not isinstance(v, bool):
+                          r_flts.append(f'entropy(finding["secret"]) <= {v}')
+                      elif k == "allowlist" and isinstance(v, dict):
+                          rp, rf = translate_allowlist_block(v, f"rules[{r_idx}].allowlist")
+                          r_flts.extend(rp)
+                          r_flts.extend(rf)
+                      elif k == "allowlists" and isinstance(v, list):
+                          for ai, ab in enumerate(v):
+                              if isinstance(ab, dict):
+                                  rp, rf = translate_allowlist_block(ab, f"rules[{r_idx}].allowlists[{ai}]")
+                                  r_flts.extend(rp)
+                                  r_flts.extend(rf)
+                      else:
+                          warn(f"Skipping unknown rule key '{k}' in legacy '.gitleaks.toml' rule '{r.get('id', r_idx)}'.")
+                  if "confidence" not in nr:
+                      nr["confidence"] = "medium"
+                  if r_flts:
+                      nr["filter"] = " || ".join(r_flts)
+                  rules_out.append(nr)
+              if rules_out:
+                  summary_parts.append(f"rules={len(rules_out)}")
+
+              pre_expr = " || ".join(pre_parts)
+              flt_expr = " || ".join(flt_parts)
+              if not pre_expr and not flt_expr and not rules_out and not extend_out.get("disabledRules") and use_default:
+                  summary_parts.append("defaults")
+              summary = ", ".join(summary_parts) if summary_parts else "defaults"
+              return pre_expr, flt_expr, extend_out, rules_out, summary
+
+          def parse_gitleaksignore(path):
+              sha_lines = []
+              pinned = []
+              skipped = 0
+              for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  if SHA64_RE.match(line):
+                      sha_lines.append(line.lower())
+                      continue
+                  if ":" in line:
+                      sha, rest = line.split(":", 1)
+                      parts = rest.rsplit(":", 2)
+                      if SHA40_RE.match(sha) and len(parts) == 3:
+                          fpath, rule_id, lineno = parts
+                          if fpath and rule_id and lineno.isdigit():
+                              pinned.append((sha.lower(), fpath, rule_id))
+                              continue
+                  skipped += 1
+              return sha_lines, pinned, skipped
+
+          resolved_cfg = None
+          resolved_ignore = None
+          compat_state = None  # (pre_expr, flt_expr, extend_out, rules_out) when using COMPAT_TOML
+
+          native_cfg = next((p for p in (".betterleaks.toml", "betterleaks.toml") if pathlib.Path(p).is_file()), None)
+          legacy_cfg = ".gitleaks.toml" if pathlib.Path(".gitleaks.toml").is_file() else None
+
+          if native_cfg:
+              if legacy_cfg:
+                  warn(f"Both '{native_cfg}' and '.gitleaks.toml' exist; using '{native_cfg}' and ignoring '.gitleaks.toml'.")
+              ok, err = check_config(native_cfg)
+              if ok:
+                  resolved_cfg = native_cfg
+              else:
+                  warn(f"Betterleaks config '{native_cfg}' failed validation ({err}); continuing with embedded default rules.")
+          elif legacy_cfg:
+              ok, _ = check_config(legacy_cfg)
+              if ok:
+                  resolved_cfg = legacy_cfg
+                  warn("Found '.gitleaks.toml' (valid under Betterleaks); using it in compatibility mode. Rename to '.betterleaks.toml' to silence this warning.")
+              else:
+                  try:
+                      pre_expr, flt_expr, extend_out, rules_out, summary = translate_gitleaks_toml(pathlib.Path(legacy_cfg))
+                      COMPAT_TOML.write_text(render_toml(pre_expr, flt_expr, extend_out, rules_out), encoding="utf-8")
+                      ok2, err2 = check_config(COMPAT_TOML)
+                      if ok2:
+                          resolved_cfg = str(COMPAT_TOML)
+                          compat_state = (pre_expr, flt_expr, extend_out, rules_out)
+                          warn(f"Translated legacy '.gitleaks.toml' for Betterleaks compatibility ({summary}). Migrate to '.betterleaks.toml' (compat translator will be removed in @v2).")
+                      else:
+                          COMPAT_TOML.unlink(missing_ok=True)
+                          warn(f"Could not translate '.gitleaks.toml' for Betterleaks ({err2}); continuing with embedded default rules. Migrate to '.betterleaks.toml'.")
+                  except Exception as exc:
+                      COMPAT_TOML.unlink(missing_ok=True)
+                      warn(f"Could not translate '.gitleaks.toml' for Betterleaks ({str(exc)[:160]}); continuing with embedded default rules. Migrate to '.betterleaks.toml'.")
+
+          native_ign = ".betterleaksignore" if pathlib.Path(".betterleaksignore").is_file() else None
+          legacy_ign = ".gitleaksignore" if pathlib.Path(".gitleaksignore").is_file() else None
+
+          if native_ign and pathlib.Path(native_ign).read_text(encoding="utf-8", errors="replace").strip():
+              if legacy_ign:
+                  warn("Both '.betterleaksignore' and '.gitleaksignore' exist; using '.betterleaksignore' and ignoring '.gitleaksignore'.")
+              resolved_ignore = native_ign
+          elif legacy_ign:
+              try:
+                  sha_lines, pinned, skipped = parse_gitleaksignore(pathlib.Path(legacy_ign))
+                  if not sha_lines and not pinned:
+                      warn("Legacy '.gitleaksignore' could not be applied (no translatable commit-pinned entries or SHA-256 fingerprints); continuing without it. Migrate to '.betterleaksignore' (SHA-256 value fingerprints) or inline '# betterleaks:allow'.")
+                  else:
+                      applied_pinned = False
+                      if pinned:
+                          clauses = [
+                              f'(attributes["git.sha"] == {json.dumps(s)} && attributes["path"] == {json.dumps(fp)} && finding["rule_id"] == {json.dumps(rid)})'
+                              for s, fp, rid in pinned
+                          ]
+                          ign_flt = " || ".join(clauses)
+                          prev_text = COMPAT_TOML.read_text(encoding="utf-8") if (compat_state and COMPAT_TOML.exists()) else None
+                          if compat_state:
+                              pre_expr, flt_expr, extend_out, rules_out = compat_state
+                              merged_flt = f"({flt_expr}) || ({ign_flt})" if flt_expr else ign_flt
+                              new_text = render_toml(pre_expr, merged_flt, extend_out, rules_out)
+                          elif resolved_cfg:
+                              abs_cfg = str(pathlib.Path(resolved_cfg).resolve())
+                              new_text = render_toml("", ign_flt, {"path": abs_cfg}, [])
+                          else:
+                              new_text = render_toml("", ign_flt, {"useDefault": True}, [])
+                          COMPAT_TOML.write_text(new_text, encoding="utf-8")
+                          ok_ign, err_ign = check_config(COMPAT_TOML)
+                          if ok_ign:
+                              resolved_cfg = str(COMPAT_TOML)
+                              applied_pinned = True
+                          else:
+                              if prev_text is not None:
+                                  COMPAT_TOML.write_text(prev_text, encoding="utf-8")
+                              else:
+                                  COMPAT_TOML.unlink(missing_ok=True)
+                              warn(f"Legacy '.gitleaksignore' could not be applied ({err_ign}); continuing without it. Migrate to '.betterleaksignore' (SHA-256 value fingerprints) or inline '# betterleaks:allow'.")
+                      if sha_lines:
+                          COMPAT_IGNORE.write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+                          resolved_ignore = str(COMPAT_IGNORE)
+                      if applied_pinned:
+                          warn(f"Found legacy '.gitleaksignore': translated {len(pinned)} commit-pinned entries for Betterleaks (commit+path+rule granularity; {skipped} unpinned/invalid entries skipped). Migrate to '.betterleaksignore' using match.fingerprint from reports/betterleaks.json.")
+              except Exception as exc:
+                  warn(f"Legacy '.gitleaksignore' could not be applied ({str(exc)[:160]}); continuing without it. Migrate to '.betterleaksignore' (SHA-256 value fingerprints) or inline '# betterleaks:allow'.")
+
+          args = []
+          if resolved_cfg:
+              args.extend(["-c", resolved_cfg])
+          if resolved_ignore:
+              args.append(f"--ignore-file={resolved_ignore}")
+          if args:
+              sys.stdout.buffer.write(b"\0".join(a.encode("utf-8") for a in args) + b"\0")
+          PYEOF
+          )
+          ec=0
+          betterleaks git . \
+            --revision="$rev_arg" \
+            --redact -s \
+            --exit-code 2 \
+            -o reports/betterleaks.json \
+            "${compat_args[@]}" || ec=$?
+          echo "betterleaks=$ec" >> reports/outcomes.txt
+          rm -f /tmp/betterleaks-compat.toml /tmp/betterleaks-compat.ignore
 
       - name: Workflow hardening (zizmor)
         id: zizmor
@@ -978,11 +1325,12 @@ jobs:
           THRESHOLD_RANK = THRESHOLD_MAP.get(FAIL_ON_SEVERITY, 4)
 
           ALL_TOOLS = [
-              "gitleaks", "zizmor", "opengrep", "trivy", "osv", "bandit", "ruff",
+              "betterleaks", "zizmor", "opengrep", "trivy", "osv", "bandit", "ruff",
               "gosec", "govulncheck", "cargo-audit", "cargo-deny", "lockfile-lint",
               "npm-audit", "clamav",
           ]
-          DEFAULT_UNRATED = {"gitleaks", "govulncheck", "lockfile-lint", "cargo-deny"}
+          DEFAULT_UNRATED = {"betterleaks", "govulncheck", "lockfile-lint", "cargo-deny"}
+          DEPRECATED_TOOL_ALIASES = {"gitleaks": "betterleaks"}
 
           def resolve_unrated_set(raw, sev_level):
               val = (raw or "").strip().lower()
@@ -999,12 +1347,16 @@ jobs:
                   if t == "default":
                       continue
                   if t.startswith("+"):
-                      if t[1:] in ALL_TOOLS:
-                          result.add(t[1:])
+                      name = DEPRECATED_TOOL_ALIASES.get(t[1:], t[1:])
+                      if name in ALL_TOOLS:
+                          result.add(name)
                   elif t.startswith("-"):
-                      result.discard(t[1:])
-                  elif t in ALL_TOOLS:
-                      result.add(t)
+                      name = DEPRECATED_TOOL_ALIASES.get(t[1:], t[1:])
+                      result.discard(name)
+                  else:
+                      name = DEPRECATED_TOOL_ALIASES.get(t, t)
+                      if name in ALL_TOOLS:
+                          result.add(name)
               return result
 
           UNRATED_SET = resolve_unrated_set(FAIL_ON_UNRATED, FAIL_ON_SEVERITY)
@@ -1303,17 +1655,40 @@ jobs:
               st = outcomes.get(tool)
               return st is not None and st.isdigit() and st != "0"
 
-          # 1. gitleaks (NEVER read Secret, Match, or Fingerprint!)
-          d = load_json("gitleaks.json")
-          if isinstance(d, list):
-              for x in d:
+          # 1. betterleaks (NEVER read match.value, match.full, or match.fingerprint!)
+          d = load_json("betterleaks.json")
+          bl_st = outcomes.get("betterleaks", "")
+          if isinstance(d, dict) and isinstance(d.get("findings"), list):
+              scan_obj = d.get("scan") if isinstance(d.get("scan"), dict) else {}
+              scan_state = scan_obj.get("state")
+              for x in d["findings"]:
                   if not isinstance(x, dict):
                       continue
-                  loc = f"{rel(x.get('File', '?'))}:{x.get('StartLine', '?')}"
-                  desc = x.get("Description") or x.get("RuleID") or ""
-                  findings_by_tool["gitleaks"].append(mk("gitleaks", x.get("RuleID", "?"), "UNRATED", loc, desc, kind="secret"))
-          elif check_numeric_nonzero("gitleaks"):
-              error_tools.add("gitleaks")
+                  loc_obj = x.get("location") if isinstance(x.get("location"), dict) else {}
+                  path = rel(loc_obj.get("path") or "?")
+                  sline = loc_obj.get("start_line")
+                  loc = f"{path}:{sline}" if isinstance(sline, int) and sline > 0 else path
+                  rid = x.get("rule_id") or "?"
+                  desc = x.get("description") or rid
+                  attrs = x.get("attributes") if isinstance(x.get("attributes"), dict) else {}
+                  commit = str(attrs.get("git.sha") or "").strip()
+                  conf = str(x.get("confidence") or "").strip().lower()
+                  tags = []
+                  if conf in ("high", "medium", "low"):
+                      tags.append(conf)
+                  if commit:
+                      tags.append(commit[:7])
+                  msg = f"[{' · '.join(tags)}] {desc}" if tags else desc
+                  findings_by_tool["betterleaks"].append(
+                      mk("betterleaks", rid, "UNRATED", loc, msg, kind="secret")
+                  )
+              incomplete = (scan_state is not None and scan_state != "complete")
+              # Exit code 2 = leaks found (--exit-code 2); any other non-zero exit with 0 findings is an error.
+              unexpected_err = (bl_st.isdigit() and bl_st not in ("0", "2") and len(findings_by_tool["betterleaks"]) == 0)
+              if incomplete or unexpected_err:
+                  error_tools.add("betterleaks")
+          elif check_numeric_nonzero("betterleaks"):
+              error_tools.add("betterleaks")
 
           # 2. zizmor (skip ignored == True)
           d = load_json("zizmor.json")
@@ -1687,7 +2062,7 @@ jobs:
 
           # ---- Build 14-row table & gating result ----
           DISPLAY = [
-              ("Secrets (gitleaks)", "gitleaks"),
+              ("Secrets (betterleaks)", "betterleaks"),
               ("Workflow hardening (zizmor)", "zizmor"),
               ("SAST (opengrep)", "opengrep"),
               ("Dependencies, IaC & secrets (trivy)", "trivy"),
@@ -1786,7 +2161,7 @@ jobs:
           elif FAIL_ON_SEVERITY != "none":
               error_blocking = bool(error_tools)
           else:
-              # Partial unrated-only gating (e.g. fail-on-severity: none + fail-on-unrated: gitleaks):
+              # Partial unrated-only gating (e.g. fail-on-severity: none + fail-on-unrated: betterleaks):
               # fail closed if an explicitly gated tool crashed; keep non-gated tool crashes warn-only.
               error_blocking = bool(error_tools & UNRATED_SET)
           should_fail = (gated_count > 0) or error_blocking
@@ -2021,7 +2396,7 @@ jobs:
           EMOJI = {"CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡", "LOW": "🔵", "INFO": "⚪", "UNRATED": "⬜"}
           TOOL_ORDER = {
               t: i for i, t in enumerate([
-                  "gitleaks", "zizmor", "opengrep", "trivy", "osv", "bandit", "ruff",
+                  "betterleaks", "zizmor", "opengrep", "trivy", "osv", "bandit", "ruff",
                   "gosec", "govulncheck", "cargo-audit", "cargo-deny", "lockfile-lint",
                   "npm-audit", "clamav",
               ])
@@ -2099,7 +2474,7 @@ jobs:
                   if m and f"B{m.group(1)}" in BANDIT_REMEDIATION:
                       return BANDIT_REMEDIATION[f"B{m.group(1)}"]
                   return f"Refactor the flagged Python security pattern (see Ruff rule `{rid}` docs). Suppress verified false positives only with `# noqa: {rid}` and justification."
-              if tool == "gitleaks":
+              if tool == "betterleaks":
                   return "Hardcoded secret detected in diff/commit history. Revoke and rotate the credential immediately, remove it from PR commits (amend/rebase + force-push), and inject via GitHub Secrets or a secret manager. *(Secret value redacted.)*"
               if tool == "trivy":
                   if kind == "secret":

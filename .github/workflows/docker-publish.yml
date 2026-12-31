@@ -68,7 +68,7 @@ jobs:
         type=raw,value=latest,enable={{is_default_branch}}
       test-command: |
         set -euo pipefail
-        for tool in git gh jq yq python3 node go docker tar gzip opengrep trivy osv-scanner gitleaks zizmor clamscan bandit ruff govulncheck gosec cargo-audit cargo-deny lockfile-lint; do
+        for tool in git gh jq yq python3 node go docker tar gzip opengrep trivy osv-scanner betterleaks zizmor clamscan bandit ruff govulncheck gosec cargo-audit cargo-deny lockfile-lint; do
           docker run --rm --entrypoint bash "$IMAGE" -c "command -v $tool" >/dev/null \
             || { echo "::error::$tool missing from linux/${EXPECTED_ARCH}"; exit 1; }
         done
@@ -81,7 +81,8 @@ jobs:
           opengrep --version >/dev/null
           trivy --version >/dev/null && trivy fs --skip-db-update --exit-code 0 /tmp >/dev/null
           osv-scanner --version >/dev/null
-          gitleaks version >/dev/null
+          betterleaks --version >/dev/null
+          betterleaks config check >/dev/null
           zizmor --version >/dev/null
           clamscan --version >/dev/null && test -f "$CLAMAV_DB_DIR/main.cvd" || test -f "$CLAMAV_DB_DIR/main.cld" || test -f "$CLAMAV_DB_DIR/daily.cvd" || test -f "$CLAMAV_DB_DIR/daily.cld"
           bandit --version >/dev/null; ruff --version >/dev/null
@@ -123,11 +124,12 @@ jobs:
             --entrypoint bash "$img" -c '
               set -euo pipefail
               [ "$(id -u)" = "1001" ]
-              for t in opengrep trivy osv-scanner gitleaks zizmor clamscan bandit ruff govulncheck gosec cargo-audit cargo-deny lockfile-lint; do command -v "$t" >/dev/null; done
+              for t in opengrep trivy osv-scanner betterleaks zizmor clamscan bandit ruff govulncheck gosec cargo-audit cargo-deny lockfile-lint; do command -v "$t" >/dev/null; done
               opengrep --version >/dev/null
               trivy fs --skip-db-update --exit-code 0 /tmp >/dev/null
               osv-scanner --version >/dev/null
-              gitleaks version >/dev/null
+              betterleaks --version >/dev/null
+              betterleaks config check >/dev/null
               zizmor --version >/dev/null
               clamscan --version >/dev/null
               test -f "$CLAMAV_DB_DIR/main.cvd" || test -f "$CLAMAV_DB_DIR/main.cld" || test -f "$CLAMAV_DB_DIR/daily.cvd" || test -f "$CLAMAV_DB_DIR/daily.cld"
