@@ -45,6 +45,10 @@ on:
         description: 'Use the baked-in weekly DBs (/opt/security-dbs) instead of downloading fresh ones.'
         type: boolean
         default: true
+      artifact-retention-days:
+        description: 'Days to retain the uploaded security-reports artifact: 0 = repository-default retention, otherwise 1-90. Defaults to 14; set to 1 on private repos low on Actions artifact storage.'
+        type: number
+        default: 14
 
 jobs:
   # No top-level permissions: block so this reusable workflow inherits the
@@ -65,6 +69,7 @@ jobs:
           INPUT_FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}
           INPUT_FAIL_ON_UNRATED: ${{ inputs.fail-on-unrated }}
           INPUT_PROFILE: ${{ inputs.profile }}
+          INPUT_ARTIFACT_RETENTION_DAYS: ${{ inputs.artifact-retention-days }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -171,6 +176,14 @@ jobs:
               profile = raw_profile
           else:
               die(f"Invalid profile '{raw_profile}'. Must be one of: {', '.join(sorted(VALID_PROFILES))}.")
+
+          raw_retention = (os.environ.get("INPUT_ARTIFACT_RETENTION_DAYS") or "").strip() or "14"
+          try:
+              retention_days = int(raw_retention)
+          except ValueError:
+              die(f"Invalid artifact-retention-days '{raw_retention}'. Must be an integer: 0 (repository default) or 1-90.")
+          if retention_days < 0 or retention_days > 90:
+              die(f"Invalid artifact-retention-days '{raw_retention}'. Must be 0 (repository default) or between 1 and 90.")
           event = (os.environ.get("EVENT_NAME") or "").strip()
           pr_base = (os.environ.get("PR_BASE_SHA") or "").strip()
           pr_head = (os.environ.get("PR_HEAD_SHA") or "").strip()
@@ -329,13 +342,14 @@ jobs:
               "link_sha": link_sha,
               "fail_on_severity": sev,
               "fail_on_unrated": unrated_norm,
+              "artifact_retention_days": retention_days,
           }
           (reports / "scope.json").write_text(json.dumps(scope_info, indent=2), encoding="utf-8")
 
           gh_out = os.environ.get("GITHUB_OUTPUT")
           if gh_out:
               with open(gh_out, "a", encoding="utf-8") as f:
-                  for k in ("mode", "file_mode", "requested", "fallback_reason", "diff_base", "diff_head", "secrets_range", "link_sha", "profile"):
+                  for k in ("mode", "file_mode", "requested", "fallback_reason", "diff_base", "diff_head", "secrets_range", "link_sha", "profile", "artifact_retention_days"):
                       val = str(scope_info[k]).replace("\n", " ")
                       f.write(f"{k}={val}\n")
                   f.write(f"changed_count={len(changed_files)}\n")
@@ -2358,7 +2372,7 @@ jobs:
         with:
           name: security-reports-${{ steps.scope.outputs.profile || inputs.profile }}
           path: reports/
-          retention-days: 14
+          retention-days: ${{ steps.scope.outputs.artifact_retention_days || inputs.artifact-retention-days }}
           if-no-files-found: ignore
 
       - name: Comment on PR
