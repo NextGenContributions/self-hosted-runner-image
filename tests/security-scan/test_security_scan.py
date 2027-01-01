@@ -710,6 +710,7 @@ class TestMatrixC(unittest.TestCase):
                 "INPUT_FAIL_ON_SEVERITY": "high",
                 "INPUT_FAIL_ON_UNRATED": "default",
                 "INPUT_PROFILE": "lite",
+                "INPUT_ARTIFACT_RETENTION_DAYS": "14",
                 "EVENT_NAME": "push",
                 "PR_BASE_SHA": "",
                 "PR_HEAD_SHA": "",
@@ -830,6 +831,37 @@ class TestMatrixC(unittest.TestCase):
             res, _ = self._run_scope(repo, {"INPUT_PROFILE": "fast"})
             self.assertEqual(res.returncode, 1)
             self.assertIn("::error::Invalid profile", res.stderr)
+
+    def test_artifact_retention_days_validation_and_wiring(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _, _ = self._init_repo(td)
+
+            # Empty -> default 14 (previous hardcoded behaviour)
+            res, out = self._run_scope(repo, {"INPUT_ARTIFACT_RETENTION_DAYS": ""})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(out["artifact_retention_days"], "14")
+
+            # Explicit values, incl. 0 = repository-default retention
+            for raw, expected in (("1", "1"), ("7", "7"), ("0", "0"), ("90", "90")):
+                res, out = self._run_scope(repo, {"INPUT_ARTIFACT_RETENTION_DAYS": raw})
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(out["artifact_retention_days"], expected)
+
+            # Invalid values -> exit 1 with a clear error
+            for raw in ("91", "-1", "banana", "1.5"):
+                res, _ = self._run_scope(repo, {"INPUT_ARTIFACT_RETENTION_DAYS": raw})
+                self.assertEqual(res.returncode, 1, raw)
+                self.assertIn("::error::Invalid artifact-retention-days", res.stderr)
+
+        # Static wiring: input defined (default 14) and the upload step uses
+        # it instead of a hardcoded retention; no hardcoded 14 remains there.
+        wf_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("artifact-retention-days:", wf_text)
+        self.assertNotIn("retention-days: 14", wf_text)
+        self.assertRegex(
+            wf_text,
+            r"retention-days:\s+\$\{\{\s*steps\.scope\.outputs\.artifact_retention_days",
+        )
 
 
 class TestMatrixD(unittest.TestCase):

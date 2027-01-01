@@ -193,6 +193,7 @@ Report-only / onboarding mode:
 | `pr-comment` | `true` | Post/update an idempotent PR comment when blocking findings occur (requires caller `pull-requests: write`). No-op on non-PR events. |
 | `trivy-severity` | `''` | Optional comma-separated Trivy severity filter. When empty, Trivy emits all severities and `fail-on-severity` gates. |
 | `offline-db` | `true` | Use the baked weekly DBs under `/opt/security-dbs`. |
+| `artifact-retention-days` | `14` | Days to retain the `security-reports-*` artifact: `0` = repository-default retention, otherwise `1`–`90`. Set to `1` on private repos running low on Actions artifact storage. |
 
 #### PR comments
 
